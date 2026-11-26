@@ -1883,6 +1883,18 @@ def _body(job: dict[str, list[str]]) -> str:
     return "\n".join(f"{k}: {line}" for k, v in job.items() for line in v)
 
 
+class TestRehearsalDispatchTargets(TestCase):
+    """Fork testing only: a rehearsal may add fan-out targets; a live run never does."""
+
+    def test_only_a_rehearsal_adds_targets(self) -> None:
+        text = json.dumps([target_of(), "x", 1])
+        self.assertEqual(rt.rehearsal_dispatch_targets("rehearsal", text), [target_of()])
+        self.assertEqual(rt.rehearsal_dispatch_targets("live", text), [])
+        self.assertEqual(rt.rehearsal_dispatch_targets("rehearsal", ""), [])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rt.rehearsal_dispatch_targets("rehearsal", "{"), [])
+
+
 class TestDispatchJobIsolation(TestCase):
     """Step-level secret scoping is no isolation boundary: every step of a job shares its filesystem, so an earlier
     step could replace the script the token-holding step runs. The dispatch tokens therefore live in a job of

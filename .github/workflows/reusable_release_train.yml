@@ -192,6 +192,8 @@ jobs:
           # both until its weekly mode exists.
           RT_SCHEDULE: ${{ github.event.schedule }}
           RT_WEEKLY_ENABLED: ${{ vars.RELEASE_TRAIN_WEEKLY }}
+          # Fork testing only: extra fan-out targets for a rehearsal (see rehearsal_dispatch_targets).
+          RT_REHEARSAL_DISPATCH_TARGETS: ${{ inputs.mode == 'rehearsal' && vars.RELEASE_TRAIN_REHEARSAL_DISPATCH_TARGETS || '' }}
         run: python3 workflow-tooling/.github/scripts/release_train.py run
 
   # The only job that sees the dispatch tokens. Isolation is per job, not per step: a step-level secret is

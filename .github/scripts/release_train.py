@@ -775,6 +775,21 @@ def _compact(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=True)
 
 
+def rehearsal_dispatch_targets(mode: str, text: str) -> list[dict[str, Any]]:
+    """Fork testing only: the extra fan-out targets of a rehearsal run (the objects of a JSON list); none otherwise."""
+    if mode != "rehearsal" or not text.strip():
+        return []
+    try:
+        extra: Any = json.loads(text)
+    except ValueError:
+        print("::warning::RELEASE_TRAIN_REHEARSAL_DISPATCH_TARGETS is not JSON; no extra targets")
+        return []
+    targets: list[dict[str, Any]] = [t for t in extra if isinstance(t, dict)] if isinstance(extra, list) else []
+    if targets:
+        print(f"::notice::rehearsal: {len(targets)} extra fan-out target(s) from RELEASE_TRAIN_REHEARSAL_DISPATCH_TARGETS")
+    return targets
+
+
 def skipped_trigger() -> str:
     """Why this run must not ask the gateway: the workflow_run it follows (Release: Publish) did not succeed. Empty
     for any other event, and for a successful Publish. The workflow passes only the run's conclusion and URL."""
@@ -829,6 +844,10 @@ def run() -> int:
         except GatewayError as e:
             print(f"::error::{e}")
             return 1
+    # Fork testing only: a rehearsal may add fan-out targets (the caller's RELEASE_TRAIN_REHEARSAL_DISPATCH_TARGETS
+    # variable, a JSON list) so the dispatch job can be exercised without a fresh rehearsal publish. They are not
+    # checked here on purpose: the dispatch job's own checks are what such a run tests.
+    conv.targets += rehearsal_dispatch_targets(mode, os.environ.get("RT_REHEARSAL_DISPATCH_TARGETS", ""))
     # The fan-out for the dispatch job, which alone has the dispatch tokens (this job never sees them).
     write_output("dispatch", "true" if conv.targets else "false")
     write_output("dispatch_doc", _compact(dispatch_output(conv)))
