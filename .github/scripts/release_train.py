@@ -972,7 +972,8 @@ def parse_dispatch_doc(text: str) -> dict[str, Any]:
             raise DispatchInputError(f"target {i} must be an object with exactly the string keys "
                                      f"{', '.join(DISPATCH_TARGET_KEYS)}")
         repo: str = target["repo"]
-        if not DISPATCH_TARGET_REPO.fullmatch(repo) or ".." in repo:
+        # Fork testing only: the seant-aws forks of FORK_DISPATCH_ORGS too, and no other seant-aws repository.
+        if not (DISPATCH_TARGET_REPO.fullmatch(repo) or repo.lower() in FORK_DISPATCH_ORGS) or ".." in repo:
             raise DispatchInputError(f"target {i}: the repository must be OpenJobDescription/<name> or "
                                      "aws-deadline/<name> with a name of letters, digits, '.', '_' and '-'")
         problem: str = _claim_problem(target["key"], repo)

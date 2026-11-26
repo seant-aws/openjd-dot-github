@@ -981,6 +981,15 @@ class TestDispatchInput(TestCase):
             with self.subTest(repo=repo):
                 self.refused(doc_text([target_of(repo)]), "OpenJobDescription/<name> or aws-deadline/<name>")
 
+    def test_the_seant_aws_forks_and_no_other_seant_aws_repository_are_accepted(self) -> None:
+        for repo in ("seant-aws/openjd-model-for-python", "seant-aws/openjd-sessions-for-python", "seant-aws/openjd-cli",
+                     "Seant-AWS/deadline-cloud-worker-agent"):
+            with self.subTest(repo=repo):
+                self.assertEqual(rt.parse_dispatch_doc(doc_text([target_of(repo)]))["targets"], [target_of(repo)])
+        for repo in ("seant-aws/openjd-rs", "seant-aws/.github"):
+            with self.subTest(repo=repo):
+                self.refused(doc_text([target_of(repo)]), "OpenJobDescription/<name> or aws-deadline/<name>")
+
     def test_a_claim_naming_another_repository_is_refused(self) -> None:
         self.refused(doc_text([{**target_of(), "repo": WA}]), "does not name its repository")
 
@@ -1249,11 +1258,10 @@ class TestRunDispatch(TestCase):
         fork = "seant-aws/openjd-cli"
         target = {**TARGET, "repo": fork, "key": f"DISPATCH#release#{fork}#openjd-sessions#0.15.2"}
         with tempfile.TemporaryDirectory() as tmp:
-            dispatch_file = Path(tmp) / "dispatch.json"
-            dispatch_file.write_text(json.dumps({"allowed": [fork], "targets": [target]}))
+            doc = {"allowed": [fork], "targets": [{k: target[k] for k in rt.DISPATCH_TARGET_KEYS}]}
             out = io.StringIO()
-            with mock.patch.dict(os.environ, {"RT_DISPATCH_FILE": str(dispatch_file), "RT_DISPATCH_REPOS": fork,
-                                              "RT_GATEWAY_FUNCTION": "fn", "RT_GATEWAY_AUDIENCE": "aud",
+            with mock.patch.dict(os.environ, {"RT_DISPATCH_DOC": json.dumps(doc), "RT_DISPATCH_REPOS": fork,
+                                              "GITHUB_OUTPUT": str(Path(tmp) / "output"),
                                               "GITHUB_STEP_SUMMARY": "", "RUNNER_TEMP": tmp,
                                               "RT_DISPATCH_TOKEN_OPENJOBDESCRIPTION": "",
                                               "RT_DISPATCH_TOKEN_AWS_DEADLINE": AWS_DEADLINE_TOKEN}), \
