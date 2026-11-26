@@ -128,7 +128,8 @@ DISPATCH_TARGET_KEYS: tuple[str, ...] = ("key", "repo", "workflow", "ref")
 DISPATCH_RESULT_KEYS: tuple[str, ...] = ("key", "ok", "status", "outcome", "error")
 DISPATCH_OUTCOMES = frozenset({"dispatched", "refused", "no-token", "failed"})
 # A fan-out target's repository: one of the two organizations' (case-insensitive, as GitHub owners are).
-DISPATCH_TARGET_REPO = re.compile(r"(?:OpenJobDescription|aws-deadline)/[A-Za-z0-9._-]{1,100}", re.IGNORECASE)
+# The name may not be only dots: GitHub has no such repository, and "." or ".." would change the API path.
+DISPATCH_TARGET_REPO = re.compile(r"(?:OpenJobDescription|aws-deadline)/(?!\.+$)[A-Za-z0-9._-]{1,100}", re.IGNORECASE)
 # A fan-out claim, DISPATCH#release#<owner>/<repo>#<package>#<version>[#<train>], split for the checks below.
 CLAIM_PARTS = re.compile(r"DISPATCH#release#([^#]*)#([^#]*)#([^#]*)(?:#(.*))?", re.DOTALL)
 PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,99}", re.ASCII)
@@ -1017,6 +1018,12 @@ def run_dispatch() -> int:
         return 0
     text: str = os.environ.get("RT_DISPATCH_DOC", "")
     if not text.strip():
+        # The runner silently drops a job output that holds a masked value, so a fan-out the train job reported
+        # can arrive here empty. That is a failure, not "nothing to dispatch".
+        if os.environ.get("RT_DISPATCH_FLAG", "") == "true":
+            print("::error::The train job reported downstream dispatches but its dispatch_doc output is empty, most "
+                  "likely because the runner dropped it for holding a masked value; nothing was dispatched.")
+            return 1
         print("No downstream dispatches.")
         return 0
     try:

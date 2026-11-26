@@ -977,7 +977,8 @@ class TestDispatchInput(TestCase):
 
     def test_a_malformed_repository_name_is_refused(self) -> None:
         for repo in ("OpenJobDescription/openjd-cli\n", "OpenJobDescription/../x", "OpenJobDescription/a b",
-                     "OpenJobDescription/", "OpenJobDescription/x/y", "OpenJobDescription/x%0A", "aws-deadline/x$y"):
+                     "OpenJobDescription/", "OpenJobDescription/x/y", "OpenJobDescription/x%0A", "aws-deadline/x$y",
+                     "OpenJobDescription/.", "aws-deadline/.."):
             with self.subTest(repo=repo):
                 self.refused(doc_text([target_of(repo)]), "OpenJobDescription/<name> or aws-deadline/<name>")
 
@@ -1036,8 +1037,8 @@ class TestDispatchJob(TestCase):
     """`release_train.py dispatch` as the dispatch job runs it: the train job's output in RT_DISPATCH_DOC, the
     caller's dispatch_repos, one token per organization; results to GITHUB_OUTPUT for the report job."""
 
-    def run_job(self, doc: str, repos: str = f"{CLI} {WA}", status: int = 204,
-                tokens: dict[str, str] | None = None) -> tuple[int, str, dict[str, str], list[tuple[str, str, str]]]:
+    def run_job(self, doc: str, repos: str = f"{CLI} {WA}", status: int = 204, tokens: dict[str, str] | None = None,
+                flag: str = "") -> tuple[int, str, dict[str, str], list[tuple[str, str, str]]]:
         calls: list[tuple[str, str, str]] = []
 
         def github_api(token: str, base: str = "") -> Any:
@@ -1053,7 +1054,7 @@ class TestDispatchJob(TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output"
             out = io.StringIO()
-            with mock.patch.dict(os.environ, {"RT_DISPATCH_DOC": doc, "RT_DISPATCH_REPOS": repos,
+            with mock.patch.dict(os.environ, {"RT_DISPATCH_DOC": doc, "RT_DISPATCH_FLAG": flag, "RT_DISPATCH_REPOS": repos,
                                               "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": tmp, **env_tokens}), \
                     mock.patch.object(rt, "github_api", github_api), \
                     mock.patch.object(rt, "invoke", lambda *a: self.fail("the dispatch job invoked the gateway")), \
@@ -1103,6 +1104,18 @@ class TestDispatchJob(TestCase):
                 code, log, outputs, calls = self.run_job(doc)
                 self.assertEqual((code, calls), (0, []))
                 self.assertIn("No downstream dispatches.", log)
+                self.assertNotIn("results", outputs)
+
+    def test_an_empty_document_when_the_train_job_says_dispatch_fails_the_job(self) -> None:
+        # The runner drops a job output holding a masked value, so dispatch can be 'true' with no document.
+        for doc in ("", " \n"):
+            with self.subTest(doc=doc):
+                code, log, outputs, calls = self.run_job(doc, flag="true")
+                self.assertEqual((code, calls), (1, []))
+                (error,) = [line for line in log.splitlines() if line.startswith("::error::")]
+                self.assertIn("masked", error)
+                self.assertIn("nothing was dispatched", error)
+                self.assertNotIn("No downstream dispatches", log)
                 self.assertNotIn("results", outputs)
 
     def test_the_results_output_never_holds_a_token(self) -> None:
@@ -1953,6 +1966,7 @@ class TestDispatchJobIsolation(TestCase):
         env = _children(self.wf.step("dispatch", "Dispatch the downstream release trains")["env"])
         self.assertEqual(_scalar(env["RT_DISPATCH_REPOS"]), "${{ inputs.dispatch_repos }}")
         self.assertEqual(_scalar(env["RT_DISPATCH_DOC"]), "${{ needs.train.outputs.dispatch_doc }}")
+        self.assertEqual(_scalar(env["RT_DISPATCH_FLAG"]), "${{ needs.train.outputs.dispatch }}")
 
     def test_no_run_script_interpolates_an_expression(self) -> None:
         for job in self.wf.jobs():

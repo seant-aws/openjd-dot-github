@@ -207,6 +207,8 @@ jobs:
   dispatch:
     name: Dispatch the downstream release trains
     needs: train
+    # !cancelled() rather than success() is deliberate: a late failure in the train job (after it wrote the
+    # fan-out) still dispatches, as the old dispatch step did. The doc is validated strictly before any dispatch.
     if: ${{ !cancelled() && needs.train.outputs.dispatch == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -245,6 +247,8 @@ jobs:
           RT_DISPATCH_TOKEN_AWS_DEADLINE: ${{ secrets.dispatch_token_aws_deadline }}
           RT_DISPATCH_REPOS: ${{ inputs.dispatch_repos }}
           RT_DISPATCH_DOC: ${{ needs.train.outputs.dispatch_doc }}
+          # The runner drops an output holding a masked value; with the flag, an empty doc fails instead of passing.
+          RT_DISPATCH_FLAG: ${{ needs.train.outputs.dispatch }}
           # Set on workflow_run only: the triggering run's conclusion and URL (see skipped_trigger).
           RT_TRIGGER_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           RT_TRIGGER_RUN_URL: ${{ github.event.workflow_run.html_url }}
