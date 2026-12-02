@@ -62,6 +62,13 @@ def route(event_name: str, event: dict[str, Any], api: Api | None = None, **kw: 
     return rt_route.route(event_name, event, api=api or Api({}), **args)
 
 
+def release_pull(version: str = "0.19.0", **fields: Any) -> dict[str, Any]:
+    pull: dict[str, Any] = {"number": 13, "merged_at": "2026-12-01T00:00:00Z",
+                            "head": {"ref": f"bot/release-{version}", "repo": {"full_name": REPO}}}
+    pull.update(fields)
+    return pull
+
+
 FIX_API = {f"/repos/{REPO}/pulls/12": bump_pr(), f"/repos/{REPO}/pulls/12/commits": bot_commits()}
 
 
@@ -108,13 +115,32 @@ class TestPush(TestCase):
 
     def test_the_merge_of_a_release_pr_publishes_a_rehearsal_once(self) -> None:
         event = {"after": SHA, "head_commit": {"message": "chore(release): 0.19.0 (#13)\n\nSigned-off-by: x"}}
-        api = Api({f"/repos/{REPO}/commits/{SHA}/pulls": []})
+        api = Api({f"/repos/{REPO}/commits/{SHA}/pulls": [release_pull()]})
         got = route("push", event, api)
         self.assertEqual((got.kind, got.version, got.sha), ("publish", "0.19.0", SHA))
-        tagged = Api({f"/repos/{REPO}/commits/{SHA}/pulls": [], f"/repos/{REPO}/git/ref/tags/0.19.0": {"object": {}}})
+        tagged = Api({f"/repos/{REPO}/commits/{SHA}/pulls": [release_pull()],
+                      f"/repos/{REPO}/git/ref/tags/0.19.0": {"object": {}}})
         self.assertEqual(route("push", event, tagged).kind, "bump")
         # Live: the repository's own Release: Publish publishes; its completion dispatches the children.
         self.assertEqual(route("push", event, api, mode="live").kind, "bump")
+
+    def test_a_release_subject_without_the_trains_merged_release_pr_does_not_publish(self) -> None:
+        # Anyone who can push to the default branch can write the subject; only the train's merged release PR of
+        # this repository for that version publishes.
+        event = {"after": SHA, "head_commit": {"message": "chore(release): 0.19.0 (#13)"}}
+        cases: dict[str, list[dict[str, Any]]] = {
+            "no PR": [],
+            "an unmerged PR": [release_pull(merged_at=None)],
+            "another version's release branch": [release_pull("0.18.0")],
+            "a fork's release branch": [release_pull(head={"ref": "bot/release-0.19.0",
+                                                           "repo": {"full_name": "someone/fork"}})],
+            "a person's branch": [release_pull(head={"ref": "release-0.19.0", "repo": {"full_name": REPO}})],
+        }
+        for name, pulls in cases.items():
+            with self.subTest(name):
+                api = Api({f"/repos/{REPO}/commits/{SHA}/pulls": pulls})
+                self.assertEqual(route("push", event, api).kind, "bump")
+                self.assertNotIn(f"/repos/{REPO}/git/ref/tags/0.19.0", api.calls)
 
     def test_any_other_push_replans_the_bump(self) -> None:
         api = Api({f"/repos/{REPO}/commits/{SHA}/pulls": [{"number": 3, "merged_at": "x",
@@ -125,7 +151,8 @@ class TestPush(TestCase):
 class TestReleasePublishRun(TestCase):
     def test_a_successful_live_publish_of_the_default_branch_dispatches_the_children(self) -> None:
         run = {"name": "Release: Publish", "conclusion": "success", "head_branch": "rt-ci",
-               "head_repository": {"full_name": REPO}, "head_sha": SHA, "event": "push"}
+               "head_repository": {"full_name": REPO}, "head_sha": SHA, "event": "push",
+               "path": ".github/workflows/release_publish.yml"}
         tags = Api({f"/repos/{REPO}/tags?per_page=20": [{"name": "0.17.0", "commit": {"sha": "c" * 40}},
                                                          {"name": "0.18.0", "commit": {"sha": SHA}}]})
         got = route("workflow_run", {"workflow_run": run}, tags, mode="live")
@@ -135,6 +162,25 @@ class TestReleasePublishRun(TestCase):
         self.assertEqual(route("workflow_run", {"workflow_run": {**run, "conclusion": "failure"}}, mode="live").kind,
                          "none")
         self.assertEqual(route("workflow_run", {"workflow_run": run}).kind, "none")  # rehearsal publishes itself
+
+    def test_only_the_repositorys_own_release_publish_workflow_on_push_or_dispatch_counts(self) -> None:
+        run = {"name": "Release: Publish", "conclusion": "success", "head_branch": "rt-ci", "event": "push",
+               "path": ".github/workflows/release_publish.yml", "head_repository": {"full_name": REPO}, "head_sha": SHA}
+        tags = {f"/repos/{REPO}/tags?per_page=20": [{"name": "0.18.0", "commit": {"sha": SHA}}]}
+        self.assertEqual(route("workflow_run", {"workflow_run": {**run, "event": "workflow_dispatch"}}, Api(tags),
+                               mode="live").kind, "publish")
+        for name, bad in {"another file named Release: Publish": {"path": ".github/workflows/evil.yml"},
+                          "no path": {"path": None},
+                          "a path with a ref": {"path": ".github/workflows/release_publish.yml@refs/heads/x"},
+                          "a pull_request run": {"event": "pull_request"},
+                          "a workflow_run run": {"event": "workflow_run"},
+                          "no event": {"event": None}}.items():
+            with self.subTest(name):
+                api = Api(tags)
+                got = route("workflow_run", {"workflow_run": {**run, **bad}}, api, mode="live")
+                self.assertEqual(got.kind, "none")
+                self.assertTrue(got.notice)
+                self.assertEqual(api.calls, [])
 
 
 class TestFixTrigger(TestCase):

@@ -25,6 +25,7 @@ on:
         required: true
         type: string
       rehearsal_parents:
+        # FORK-ONLY(rehearsal-parents): this input.
         # Fork testing only: the owner/repo names (space or comma separated) of parents whose release-train
         # rehearsal versions this repository pins. Their newest rehearsal prerelease's sdist and wheel are put on
         # pip's and uv's find-links; nothing of them is on PyPI. Empty (the default): no change.
@@ -119,6 +120,7 @@ jobs:
         uv pip install --system --upgrade hatch 'virtualenv<21; python_version < "3.10"'
         python -c "import os, shutil; open(os.environ['GITHUB_ENV'], 'a').write(f'HATCH_ENV_TYPE_VIRTUAL_UV_PATH={shutil.which(\"uv\")}\n')"
 
+    # FORK-ONLY(rehearsal-parents): these three steps.
     # Fork testing only (rehearsal_parents): the release train's rehearsal parents, from their fork prereleases. The
     # script comes from this workflow's own repository and commit, and its checkout is removed before anything is
     # built, so it never lands in the repository's sdist.

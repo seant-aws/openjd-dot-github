@@ -45,6 +45,7 @@
 #        dispatch_workflow          live mode only: the repository's own Release: Bump (release_bump.yml) on the
 #                                   default branch, with GITHUB_TOKEN (a workflow_dispatch in the job's own repository)
 #      Actions of one request run in order; after a failure the rest of that request is skipped.
+#      The GitHub-first fix jobs (Context.fix) accept only FIX_KINDS, and only for bot/rt-bump (see _fix_phase).
 #   5. Report the results with {"phase": "report"}.
 #   6. Wait while the gateway says a train of this repository is busy (a step is running, or a gate this run just
 #      answered has not re-run yet): ask again with {"phase": "wait"} every POLL_S seconds and do the actions it
@@ -95,7 +96,7 @@ from typing import Any, Callable
 KINDS = frozenset({"push", "open_or_update_pr", "pr_status", "create_tag_and_prerelease", "comment",
                    "dispatch_workflow"})
 # The modes a caller's RELEASE_TRAIN_MODE may name; any other value fails the run before anything is asked.
-# Rehearsal exists only on this fork-testing branch, never upstream.
+# FORK-ONLY(rehearsal-mode): rehearsal exists only on this fork-testing branch, never upstream.
 MODES = frozenset({"live", "rehearsal"})
 # A bot branch: path components of safe characters, none starting with "." or ending in ".lock".
 BOT_BRANCH = re.compile(r"bot/(?!\.)[A-Za-z0-9._+-]+(?<!\.lock)(/(?!\.)[A-Za-z0-9._+-]+(?<!\.lock))*")
@@ -103,11 +104,14 @@ RELEASE_TAG = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 SHA = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 ACTION_ID = re.compile(r"[A-Za-z0-9|_-]{1,200}")
+# FORK-ONLY(rehearsal-mode): the title of a rehearsal prerelease.
 REHEARSAL_SUFFIX = "(release-train rehearsal, not an official release)"
 # The only labels the train asks for, with how they are created when missing.
 LABELS = {"agent-modified": ("d93f0b", "Contains commits written by the release train's fix agent; needs human review"),
           "needs-human": ("b60205", "The release train's fix agent could not finish; a person must complete this PR")}
 DISPATCHABLE = frozenset({"release_bump.yml"})
+# What a GitHub-first fix job (Context.fix) may do: the fix train writes only its bump PR's branch.
+FIX_KINDS = frozenset({"push", "open_or_update_pr", "pr_status", "comment"})
 # Release: Bump's one input (the repositories' release_bump.yml).
 BUMP_INPUTS: dict[str, frozenset[str]] = {"force_version_bump": frozenset({"", "patch", "minor", "major"})}
 # The fan-out: the one workflow of a downstream repository the dispatch step may start.
@@ -117,8 +121,9 @@ FANOUT_WORKFLOW = "release_train.yml"
 DISPATCH_TOKEN_ENV: dict[str, str] = {"openjobdescription": "RT_DISPATCH_TOKEN_OPENJOBDESCRIPTION",
                                       "aws-deadline": "RT_DISPATCH_TOKEN_AWS_DEADLINE"}
 DISPATCH_ORG_NAMES: dict[str, str] = {"openjobdescription": "OpenJobDescription", "aws-deadline": "aws-deadline"}
-# Fork testing only (this rehearsal branch, never upstream): the seant-aws forks, each mapped to the organization
-# whose token dispatches it, the same token its upstream repository gets. No other seant-aws repository is allowed.
+# FORK-ONLY(fork-dispatch-orgs): fork testing only (this rehearsal branch, never upstream, and only in rehearsal mode):
+# the seant-aws forks, each mapped to the organization whose token dispatches it, the same token its upstream
+# repository gets. No other seant-aws repository is allowed.
 FORK_DISPATCH_ORGS: dict[str, str] = {"seant-aws/openjd-model-for-python": "openjobdescription",
                                       "seant-aws/openjd-sessions-for-python": "openjobdescription",
                                       "seant-aws/openjd-cli": "openjobdescription",
@@ -189,6 +194,9 @@ class Context:
     schedule: str = ""
     weekly_enabled: str = ""
     sleep: Callable[[float], None] = time.sleep
+    # A GitHub-first fix job: only FIX_KINDS on bot/rt-bump, an agent push only of Agent-Session commits on its lease,
+    # and the PR labelled agent-modified before that push.
+    fix: bool = False
     pushed: dict[str, str] = field(default_factory=dict)
     _cloned: bool = False
 
@@ -236,6 +244,20 @@ def _number(action: dict[str, Any]) -> int:
     return value
 
 
+def _fix_phase(action: dict[str, Any]) -> None:
+    """A fix job's narrower allowlist: FIX_KINDS only, and the branch actions only for bot/rt-bump (Refused otherwise).
+    A fix job holds contents and pull-requests write, so the generic set (any bot/* branch, a rehearsal tag and
+    prerelease) is not its to use."""
+    kind: str = str(action.get("kind"))
+    if kind not in FIX_KINDS:
+        raise Refused(f"{kind}: a fix may do only {', '.join(sorted(FIX_KINDS))}")
+    if kind in ("push", "open_or_update_pr", "pr_status") and action.get("branch") != BUMP_BRANCH:
+        raise Refused(f"{kind}: a fix may write only {BUMP_BRANCH}, not {str(action.get('branch'))[:200]!r}")
+    if kind == "push" and "lease" not in action:
+        # The agent's commits sit on the bump the train gated; without that head there is nothing to check them on.
+        raise Refused("push: a fix push needs the lease (the bump head its commits sit on)")
+
+
 def validate(action: Any, ctx: Context) -> dict[str, Any]:
     """The action if this script may perform it in this repository; Refused otherwise."""
     if not isinstance(action, dict):
@@ -245,6 +267,8 @@ def validate(action: Any, ctx: Context) -> dict[str, Any]:
         raise Refused(f"unknown action kind {kind!r}")
     if not isinstance(action.get("id"), str) or not ACTION_ID.fullmatch(action["id"]):
         raise Refused(f"{kind}: bad action id")
+    if ctx.fix:
+        _fix_phase(action)
     if kind == "push":
         _bot(action)
         _sha(action, "tip")
@@ -277,6 +301,7 @@ def validate(action: Any, ctx: Context) -> dict[str, Any]:
         _bot(action)
         _sha(action, "tip")
     elif kind == "create_tag_and_prerelease":
+        # FORK-ONLY(rehearsal-mode): the rehearsal's own tag and prerelease.
         if ctx.mode != "rehearsal":
             raise Refused("create_tag_and_prerelease: only in rehearsal mode (in live mode the repository's own "
                           "release workflow tags and releases)")
@@ -398,19 +423,52 @@ def do_push(action: dict[str, Any], ctx: Context) -> dict[str, Any]:
     problems: list[str] = guarded_changes(ctx.git_dir, base, tip)
     if problems:
         raise Refused(f"push: refusing {branch}: {'; '.join(problems)}")
+    lease: str = str(action.get("lease") or "")
+    if ctx.fix:
+        _agent_commits_only(ctx, lease, tip)
     ref: str = f"refs/heads/{branch}"
     remote: str = _remote_head(ctx, ref)
     pushed: bool = remote != tip
-    lease: str = str(action.get("lease") or "")
     if pushed and lease and remote != lease:
         # A fix train's commits sit on the bump it gated (the lease): a branch rebuilt since is not replaced.
         raise Refused(f"push: {branch} is at {remote[:12] or '(absent)'}, not the lease {lease[:12]}")
+    if pushed and ctx.fix:
+        # Labelled before the agent's commits land: the CI run they cause, and every route after it, see an
+        # agent-modified PR (no PR token, no second fix). The push itself is this job's GITHUB_TOKEN's.
+        _label_bump_pr_agent_modified(ctx)
     if pushed:
         # Exact lease on what the branch holds now (absent, or an earlier train's push): nothing else is replaced.
         git(ctx.git_dir, "push", "--porcelain", "--no-verify", "--no-follow-tags", f"--force-with-lease={ref}:{remote}",
             ctx.remote_url, f"{tip}:{ref}", token=ctx.token)
     ctx.pushed[branch] = tip
     return {"branch": branch, "sha": tip, "pushed": pushed}
+
+
+def _agent_commits_only(ctx: Context, lease: str, tip: str) -> None:
+    """A fix push adds only the agent's commits, each with an Agent-Session trailer, on top of the lease (the bump the
+    train gated; base..lease is the train's own bump, which carries none)."""
+    if not lease or lease == tip or not _ancestor(ctx, lease, tip):
+        raise Refused(f"push: a fix push must add the agent's commits on top of the lease {lease[:12] or '(none)'}")
+    log: str = git(ctx.git_dir, "log", "--format=%H%x1f%(trailers:key=Agent-Session,valueonly)%x1e",
+                   f"{lease}..{tip}").stdout
+    for record in filter(None, (r.strip("\n") for r in log.split("\x1e"))):
+        sha, trailer = (record.split("\x1f", 1) + [""])[:2]
+        if not trailer.strip():
+            raise Refused(f"push: commit {sha[:12]} has no Agent-Session trailer "
+                          "(a fix pushes only the agent's commits)")
+
+
+def _label_bump_pr_agent_modified(ctx: Context) -> None:
+    query: str = urllib.parse.urlencode({"head": f"{ctx.owner}:{BUMP_BRANCH}", "state": "open"})
+    found: Any = ctx.api("GET", f"/repos/{ctx.repo}/pulls?{query}")
+    own: list[dict[str, Any]] = [p for p in found if isinstance(p, dict)
+                                 and (p.get("head") or {}).get("ref") == BUMP_BRANCH
+                                 and ((p.get("head") or {}).get("repo") or {}).get("full_name") == ctx.repo] \
+        if isinstance(found, list) else []
+    if not own:
+        raise Refused(f"push: no open {BUMP_BRANCH} PR of {ctx.repo} to label agent-modified; nothing is pushed")
+    _ensure_label("agent-modified", ctx)
+    ctx.api("POST", f"/repos/{ctx.repo}/issues/{own[0]['number']}/labels", {"labels": ["agent-modified"]})
 
 
 def _pr_out(pr: dict[str, Any]) -> dict[str, Any]:
@@ -515,7 +573,10 @@ def do_create_tag_and_prerelease(action: dict[str, Any], ctx: Context) -> dict[s
 
 
 def do_comment(action: dict[str, Any], ctx: Context) -> dict[str, Any]:
-    _own_bot_pr(ctx.api("GET", f"/repos/{ctx.repo}/pulls/{action['number']}"), ctx)
+    pr: dict[str, Any] = ctx.api("GET", f"/repos/{ctx.repo}/pulls/{action['number']}")
+    _own_bot_pr(pr, ctx)
+    if ctx.fix and pr["head"]["ref"] != BUMP_BRANCH:
+        raise Refused(f"comment: PR #{action['number']} is from {pr['head']['ref']}, not {BUMP_BRANCH}")
     made: dict[str, Any] = ctx.api("POST", f"/repos/{ctx.repo}/issues/{action['number']}/comments",
                                    {"body": action["body"]})
     return {"url": str(made.get("html_url", ""))}
@@ -793,6 +854,7 @@ def _compact(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=True)
 
 
+# FORK-ONLY(rehearsal-dispatch-targets): the caller's RELEASE_TRAIN_REHEARSAL_DISPATCH_TARGETS.
 def rehearsal_dispatch_targets(mode: str, text: str) -> list[dict[str, Any]]:
     """Fork testing only: the extra fan-out targets of a rehearsal run (the objects of a JSON list); none otherwise."""
     if mode != "rehearsal" or not text.strip():
@@ -862,6 +924,7 @@ def run() -> int:
         except GatewayError as e:
             print(f"::error::{e}")
             return 1
+    # FORK-ONLY(rehearsal-dispatch-targets): the extra targets below.
     # Fork testing only: a rehearsal may add fan-out targets (the caller's RELEASE_TRAIN_REHEARSAL_DISPATCH_TARGETS
     # variable, a JSON list) so the dispatch job can be exercised without a fresh rehearsal publish. They are not
     # checked here on purpose: the dispatch job's own checks are what such a run tests.
@@ -889,10 +952,12 @@ def run() -> int:
 # -- the dispatch step ------------------------------------------------------------
 
 
-def dispatch_org(repo: str) -> str:
-    """The organization (lower case) whose token dispatches `repo`: its owner, or for a seant-aws fork its
-    upstream's organization (FORK_DISPATCH_ORGS). Not a key of DISPATCH_TOKEN_ENV when the repo is refused."""
-    return FORK_DISPATCH_ORGS.get(repo.lower(), repo.split("/", 1)[0].lower())
+def dispatch_org(repo: str, mode: str = "") -> str:
+    """The organization (lower case) whose token dispatches `repo`: its owner, or in rehearsal mode for a seant-aws
+    fork its upstream's organization (FORK_DISPATCH_ORGS). Not a key of DISPATCH_TOKEN_ENV when the repo is refused."""
+    owner: str = repo.split("/", 1)[0].lower()
+    # FORK-ONLY(fork-dispatch-orgs): the forks get their upstream's token in rehearsal mode only.
+    return FORK_DISPATCH_ORGS.get(repo.lower(), owner) if mode == "rehearsal" else owner
 
 
 def parse_repos(text: str) -> frozenset[str]:
@@ -901,7 +966,8 @@ def parse_repos(text: str) -> frozenset[str]:
 
 
 def _dispatch_one(target: dict[str, Any], tokens: dict[str, str], allowed: set[str], caller_repos: frozenset[str],
-                  api_for: Callable[[str], Callable[..., Any]], sleep: Callable[[float], None]) -> dict[str, Any]:
+                  api_for: Callable[[str], Callable[..., Any]], sleep: Callable[[float], None],
+                  mode: str = "") -> dict[str, Any]:
     key: str = str(target.get("key", ""))
     repo: str = str(target.get("repo", ""))
     out: dict[str, Any] = {"key": key, "repo": repo, "ok": False, "status": 0, "outcome": "refused", "error": ""}
@@ -910,7 +976,7 @@ def _dispatch_one(target: dict[str, Any], tokens: dict[str, str], allowed: set[s
             or target.get("workflow") != FANOUT_WORKFLOW or not BRANCH_NAME.fullmatch(ref):
         out["error"] = f"a dispatch may start only {FANOUT_WORKFLOW} of an owner/repo on a branch"
         return out
-    org: str = dispatch_org(repo)
+    org: str = dispatch_org(repo, mode)
     if org not in DISPATCH_TOKEN_ENV:
         out["error"] = f"{repo} is owned by neither OpenJobDescription nor aws-deadline"
         return out
@@ -949,12 +1015,12 @@ def _dispatch_one(target: dict[str, Any], tokens: dict[str, str], allowed: set[s
 
 def dispatch(doc: dict[str, Any], tokens: dict[str, str], caller_repos: frozenset[str],
              api_for: Callable[[str], Callable[..., Any]], sleep: Callable[[float], None] = time.sleep,
-             ) -> list[dict[str, Any]]:
+             mode: str = "") -> list[dict[str, Any]]:
     """Dispatch each fan-out target the run collected with its organization's token (`tokens`, keyed by the
     lower-case owner); one result per target, never naming a token."""
     allowed: set[str] = {str(r) for r in doc.get("allowed", [])}
     targets: list[Any] = [t for t in doc.get("targets", []) if isinstance(t, dict)][:MAX_DISPATCH_TARGETS]
-    return [_dispatch_one(t, tokens, allowed, caller_repos, api_for, sleep) for t in targets]
+    return [_dispatch_one(t, tokens, allowed, caller_repos, api_for, sleep, mode) for t in targets]
 
 
 class DispatchInputError(ValueError):
@@ -981,7 +1047,7 @@ def _claim_problem(key: str, repo: str) -> str:
     return ""
 
 
-def parse_dispatch_doc(text: str) -> dict[str, Any]:
+def parse_dispatch_doc(text: str, mode: str = "") -> dict[str, Any]:
     """The train job's dispatch_doc output, checked field by field: an object with exactly "allowed" (at most
     MAX_ALLOWED_REPOS owner/repo names) and "targets" (at most MAX_DISPATCH_TARGETS objects with exactly the string
     keys DISPATCH_TARGET_KEYS: a claim key naming its repository with a package name and an X.Y.Z version, a
@@ -1009,8 +1075,10 @@ def parse_dispatch_doc(text: str) -> dict[str, Any]:
             raise DispatchInputError(f"target {i} must be an object with exactly the string keys "
                                      f"{', '.join(DISPATCH_TARGET_KEYS)}")
         repo: str = target["repo"]
-        # Fork testing only: the seant-aws forks of FORK_DISPATCH_ORGS too, and no other seant-aws repository.
-        if not (DISPATCH_TARGET_REPO.fullmatch(repo) or repo.lower() in FORK_DISPATCH_ORGS) or ".." in repo:
+        # FORK-ONLY(fork-dispatch-orgs): in rehearsal mode the seant-aws forks of FORK_DISPATCH_ORGS too, and no
+        # other seant-aws repository.
+        fork: bool = mode == "rehearsal" and repo.lower() in FORK_DISPATCH_ORGS
+        if not (DISPATCH_TARGET_REPO.fullmatch(repo) or fork) or ".." in repo:
             raise DispatchInputError(f"target {i}: the repository must be OpenJobDescription/<name> or "
                                      "aws-deadline/<name> with a name of letters, digits, '.', '_' and '-'")
         problem: str = _claim_problem(target["key"], repo)
@@ -1034,6 +1102,7 @@ def run_dispatch() -> int:
         print("No downstream dispatches: the Release: Publish run this follows did not succeed.")
         return 0
     text: str = os.environ.get("RT_DISPATCH_DOC", "")
+    mode: str = os.environ.get("RT_MODE", "")
     if not text.strip():
         # The runner silently drops a job output that holds a masked value, so a fan-out the train job reported
         # can arrive here empty. That is a failure, not "nothing to dispatch".
@@ -1044,7 +1113,7 @@ def run_dispatch() -> int:
         print("No downstream dispatches.")
         return 0
     try:
-        doc: dict[str, Any] = parse_dispatch_doc(text)
+        doc: dict[str, Any] = parse_dispatch_doc(text, mode)
     except DispatchInputError as e:
         print(f"::error::{e}; nothing was dispatched.")
         return 1
@@ -1054,8 +1123,8 @@ def run_dispatch() -> int:
     tokens: dict[str, str] = {org: os.environ.get(env, "").strip() for org, env in DISPATCH_TOKEN_ENV.items()}
     base: str = os.environ.get("GITHUB_API_URL", "https://api.github.com")
     results: list[dict[str, Any]] = dispatch(doc, tokens, parse_repos(os.environ.get("RT_DISPATCH_REPOS", "")),
-                                             lambda t: github_api(t, base))
-    for org in sorted({dispatch_org(r["repo"]) for r in results if r["outcome"] == "no-token"}):
+                                             lambda t: github_api(t, base), mode=mode)
+    for org in sorted({dispatch_org(r["repo"], mode) for r in results if r["outcome"] == "no-token"}):
         print(f"::notice::No dispatch token is configured for {DISPATCH_ORG_NAMES[org]}: its downstream "
               "repositories are not dispatched; their daily release-train run picks the release up.")
     lines: list[str] = ["## Downstream dispatches", "", "| repository | result |", "| --- | --- |"]
@@ -1582,6 +1651,7 @@ def run_publish() -> int:
     dist_dir: Path = Path(os.environ["RT_DIST_DIR"])
     manifest_path: Path = dist_dir / "manifest.json"
     want: str = os.environ.get("RT_MANIFEST_SHA256", "")
+    # FORK-ONLY(rehearsal-mode): the rehearsal publish (live mode publishes through the repository's own workflow).
     if os.environ.get("RT_MODE") != "rehearsal":
         print("::error::publish runs only in rehearsal mode (the repository's own Release: Publish publishes live)")
         return 1
@@ -1712,8 +1782,9 @@ def _run_fix(first_of: Callable[[str], dict[str, Any]]) -> int:
         def call(payload: dict[str, Any]) -> dict[str, Any]:
             return invoke(function, {**payload, "id_token": id_token(audience)}, workdir)
 
+        # fix=True: only the fix allowlist (FIX_KINDS on bot/rt-bump), pushed with this job's GITHUB_TOKEN.
         ctx: Context = Context(repo=repo, default_branch=default_branch, token=token, mode=mode, workdir=workdir,
-                               api=api, download=download)
+                               api=api, download=download, fix=True)
         try:
             conv: Conversation = converse(ctx, call, wait_s=wait_s, first=first, repoll=False)
         except GatewayError as e:
@@ -1757,14 +1828,14 @@ def run_fix_poll() -> int:
 
 def dispatch_children(repos: frozenset[str], package: str, version: str, tokens: dict[str, str],
                       api_for: Callable[[str], Callable[..., Any]], sleep: Callable[[float], None] = time.sleep,
-                      ) -> list[dict[str, Any]]:
+                      mode: str = "") -> list[dict[str, Any]]:
     """After a release: release_train.yml of each of the caller's dispatch_repos on its default branch, each with its
     organization's token (the same checks as the gateway path's dispatch, with the caller's list as the allowlist)."""
     if not STRICT_VERSION.fullmatch(version) or not PACKAGE_NAME.fullmatch(package):
         raise DispatchInputError("the release names no package and X.Y.Z version")
     results: list[dict[str, Any]] = []
     for repo in sorted(repos):
-        org: str = dispatch_org(repo)
+        org: str = dispatch_org(repo, mode)
         token: str = tokens.get(org, "")
         ref: str = "mainline"  # replaced by the repository's default branch below; _dispatch_one checks it again
         if org in DISPATCH_TOKEN_ENV and token and REPO_NAME.fullmatch(repo) and ".." not in repo:
@@ -1774,7 +1845,7 @@ def dispatch_children(repos: frozenset[str], package: str, version: str, tokens:
                 pass  # _dispatch_one reads it again and reports the failure
         target: dict[str, Any] = {"key": f"DISPATCH#release#{repo}#{package}#{version}", "repo": repo,
                                   "workflow": FANOUT_WORKFLOW, "ref": ref}
-        results.append(_dispatch_one(target, tokens, {repo}, repos, api_for, sleep))
+        results.append(_dispatch_one(target, tokens, {repo}, repos, api_for, sleep, mode))
     return results
 
 
@@ -1788,7 +1859,8 @@ def run_dispatch_children() -> int:
     tokens: dict[str, str] = {org: os.environ.get(env, "").strip() for org, env in DISPATCH_TOKEN_ENV.items()}
     base: str = os.environ.get("GITHUB_API_URL", "https://api.github.com")
     try:
-        results: list[dict[str, Any]] = dispatch_children(repos, package, version, tokens, lambda t: github_api(t, base))
+        results: list[dict[str, Any]] = dispatch_children(repos, package, version, tokens, lambda t: github_api(t, base),
+                                                          mode=os.environ.get("RT_MODE", ""))
     except DispatchInputError as e:
         print(f"::error::{e}; nothing was dispatched.")
         return 1
@@ -1810,7 +1882,9 @@ def run_release_bump() -> int:
     ctx: Context = Context(repo=repo, default_branch=default_branch, token="", mode=os.environ.get("RT_MODE", ""),
                            workdir=Path("."), api=api, download=download)
     open_prs: Any = api("GET", f"/repos/{repo}/pulls?state=open&per_page=100")
-    pending: list[str] = [str(p["head"]["ref"]) for p in open_prs if str(p["head"]["ref"]).startswith("bump/")]
+    # Only this repository's own bump/* branch: a fork's PR from a branch of that name holds nothing.
+    pending: list[str] = [str(p["head"]["ref"]) for p in open_prs if str(p["head"]["ref"]).startswith("bump/")
+                          and ((p["head"].get("repo") or {}).get("full_name")) == repo]
     if pending:
         _summary_line(f"Release: Bump's PR {pending[0]} is open; no second release.")
         return 0

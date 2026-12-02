@@ -807,7 +807,8 @@ BOTH_TOKENS = {"openjobdescription": OPENJD_TOKEN, "aws-deadline": AWS_DEADLINE_
 
 class TestDispatchStep(TestCase):
     def dispatch(self, tokens: dict[str, str] | None = None, repos: str = CLI, allowed: list[str] | None = None,
-                 targets: list[dict[str, Any]] | None = None, api: DispatchApi | None = None) -> list[dict[str, Any]]:
+                 targets: list[dict[str, Any]] | None = None, api: DispatchApi | None = None,
+                 mode: str = "live") -> list[dict[str, Any]]:
         self.api = api or DispatchApi()
         self.tokens_used: list[str] = []
         doc = {"allowed": [CLI] if allowed is None else allowed, "targets": [TARGET] if targets is None else targets}
@@ -817,7 +818,7 @@ class TestDispatchStep(TestCase):
             return self.api
 
         return rt.dispatch(doc, BOTH_TOKENS if tokens is None else tokens, rt.parse_repos(repos), api_for,
-                           sleep=lambda s: None)
+                           sleep=lambda s: None, mode=mode)
 
     def test_an_allowed_target_is_dispatched_on_its_default_branch_only(self) -> None:
         (result,) = self.dispatch()
@@ -882,17 +883,29 @@ class TestDispatchStep(TestCase):
                             ("Seant-AWS/deadline-cloud-worker-agent", AWS_DEADLINE_TOKEN)):
             with self.subTest(repo=repo):
                 target = {**TARGET, "repo": repo, "key": f"DISPATCH#release#{repo}#openjd-sessions#0.15.2"}
-                (result,) = self.dispatch(targets=[target], repos=repo, allowed=[repo])
+                (result,) = self.dispatch(targets=[target], repos=repo, allowed=[repo], mode="rehearsal")
                 self.assertEqual((result["ok"], result["outcome"]), (True, "dispatched"))
                 self.assertEqual(self.tokens_used, [token])
                 self.assertEqual([c[1] for c in self.api.calls if c[0] == "POST"],
                                  [f"/repos/{repo}/actions/workflows/release_train.yml/dispatches"])
 
+    def test_outside_rehearsal_mode_a_seant_aws_fork_is_refused_without_calling_github(self) -> None:
+        for mode in ("live", "", "staging"):
+            with self.subTest(mode=mode):
+                repo = "seant-aws/openjd-cli"
+                target = {**TARGET, "repo": repo, "key": f"DISPATCH#release#{repo}#openjd-sessions#0.15.2"}
+                (result,) = self.dispatch(targets=[target], repos=repo, allowed=[repo], mode=mode)
+                self.assertEqual((result["ok"], result["outcome"]), (False, "refused"))
+                self.assertIn("neither OpenJobDescription nor aws-deadline", result["error"])
+                self.assertEqual(self.api.calls, [])
+                self.assertEqual(self.tokens_used, [])
+                self.assertEqual(rt.dispatch_org(repo, mode), "seant-aws")
+
     def test_a_fork_without_its_orgs_token_skips_without_the_other_token(self) -> None:
         repo = "seant-aws/deadline-cloud-worker-agent"
         target = {**TARGET, "repo": repo, "key": f"DISPATCH#release#{repo}#openjd-sessions#0.15.2"}
         (result,) = self.dispatch(tokens={"openjobdescription": OPENJD_TOKEN}, targets=[target], repos=repo,
-                                  allowed=[repo])
+                                  allowed=[repo], mode="rehearsal")
         self.assertEqual((result["ok"], result["outcome"]), (False, "no-token"))
         self.assertIn("aws-deadline", result["error"])
         self.assertEqual(self.tokens_used, [])
@@ -1008,10 +1021,15 @@ class TestDispatchInput(TestCase):
         for repo in ("seant-aws/openjd-model-for-python", "seant-aws/openjd-sessions-for-python", "seant-aws/openjd-cli",
                      "Seant-AWS/deadline-cloud-worker-agent"):
             with self.subTest(repo=repo):
-                self.assertEqual(rt.parse_dispatch_doc(doc_text([target_of(repo)]))["targets"], [target_of(repo)])
+                self.assertEqual(rt.parse_dispatch_doc(doc_text([target_of(repo)]), mode="rehearsal")["targets"],
+                                 [target_of(repo)])
+                # Only a rehearsal dispatches the forks (FORK-ONLY): a live train refuses them.
+                with self.assertRaisesRegex(rt.DispatchInputError, "OpenJobDescription/<name> or aws-deadline/<name>"):
+                    rt.parse_dispatch_doc(doc_text([target_of(repo)]), mode="live")
         for repo in ("seant-aws/openjd-rs", "seant-aws/.github"):
-            with self.subTest(repo=repo):
-                self.refused(doc_text([target_of(repo)]), "OpenJobDescription/<name> or aws-deadline/<name>")
+            with self.subTest(repo=repo), \
+                    self.assertRaisesRegex(rt.DispatchInputError, "OpenJobDescription/<name> or aws-deadline/<name>"):
+                rt.parse_dispatch_doc(doc_text([target_of(repo)]), mode="rehearsal")
 
     def test_a_claim_naming_another_repository_is_refused(self) -> None:
         self.refused(doc_text([{**target_of(), "repo": WA}]), "does not name its repository")
@@ -1296,6 +1314,7 @@ class TestRunDispatch(TestCase):
             doc = {"allowed": [fork], "targets": [{k: target[k] for k in rt.DISPATCH_TARGET_KEYS}]}
             out = io.StringIO()
             with mock.patch.dict(os.environ, {"RT_DISPATCH_DOC": json.dumps(doc), "RT_DISPATCH_REPOS": fork,
+                                              "RT_MODE": "rehearsal",
                                               "GITHUB_OUTPUT": str(Path(tmp) / "output"),
                                               "GITHUB_STEP_SUMMARY": "", "RUNNER_TEMP": tmp,
                                               "RT_DISPATCH_TOKEN_OPENJOBDESCRIPTION": "",
@@ -1989,6 +2008,8 @@ class TestDispatchJobIsolation(TestCase):
         self.assertEqual(_scalar(env["RT_DISPATCH_REPOS"]), "${{ inputs.dispatch_repos }}")
         self.assertEqual(_scalar(env["RT_DISPATCH_DOC"]), "${{ needs.train.outputs.dispatch_doc }}")
         self.assertEqual(_scalar(env["RT_DISPATCH_FLAG"]), "${{ needs.train.outputs.dispatch }}")
+        # The mode only gates the fork targets (FORK-ONLY): a live train never dispatches a seant-aws fork.
+        self.assertEqual(_scalar(env["RT_MODE"]), "${{ inputs.mode }}")
 
     def test_no_run_script_interpolates_an_expression(self) -> None:
         for job in self.wf.jobs():

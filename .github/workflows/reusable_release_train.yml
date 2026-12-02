@@ -192,6 +192,7 @@ jobs:
           # both until its weekly mode exists.
           RT_SCHEDULE: ${{ github.event.schedule }}
           RT_WEEKLY_ENABLED: ${{ vars.RELEASE_TRAIN_WEEKLY }}
+          # FORK-ONLY(rehearsal-dispatch-targets): the next line.
           # Fork testing only: extra fan-out targets for a rehearsal (see rehearsal_dispatch_targets).
           RT_REHEARSAL_DISPATCH_TARGETS: ${{ inputs.mode == 'rehearsal' && vars.RELEASE_TRAIN_REHEARSAL_DISPATCH_TARGETS || '' }}
         run: python3 workflow-tooling/.github/scripts/release_train.py run
@@ -249,6 +250,8 @@ jobs:
           RT_DISPATCH_DOC: ${{ needs.train.outputs.dispatch_doc }}
           # The runner drops an output holding a masked value; with the flag, an empty doc fails instead of passing.
           RT_DISPATCH_FLAG: ${{ needs.train.outputs.dispatch }}
+          # FORK-ONLY(fork-dispatch-orgs): the seant-aws forks are dispatched in rehearsal mode only.
+          RT_MODE: ${{ inputs.mode }}
           # Set on workflow_run only: the triggering run's conclusion and URL (see skipped_trigger).
           RT_TRIGGER_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           RT_TRIGGER_RUN_URL: ${{ github.event.workflow_run.html_url }}

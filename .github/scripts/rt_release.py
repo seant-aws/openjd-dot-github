@@ -59,6 +59,7 @@ def git(repo: Path, *args: str, strip: bool = True) -> str:
 
 OPENJD: str = "openjd"
 DEADLINE: str = "deadline"
+# FORK-ONLY(rehearsal-mode): the rehearsal release title.
 RELEASE_TITLE_SUFFIX: str = "(release-train rehearsal, not an official release)"
 # A rehearsal tag on a fork: a plain release version, as the upstreams tag (e.g. 0.9.1).
 RELEASE_TAG = re.compile(r"^\d+\.\d+\.\d+$")

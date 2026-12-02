@@ -29,12 +29,15 @@
 #   publish    contents write                  tags, creates the rehearsal prerelease, attaches the dists (rehearsal)
 #   dispatch   no permissions; dispatch tokens release_train.yml of each dispatch_repos repository
 #   fix        contents/pull-requests write,   the gateway's fix phase, then its handoffs; the AWS role may only
-#              id-token write; role_arn        invoke the gateway
+#              id-token write; role_arn        invoke the gateway. Only bot/rt-bump: the agent's Agent-Session
+#                                              commits on the gated bump, pushed with GITHUB_TOKEN after the job
+#                                              labels the PR agent-modified; never a tag, release or other branch
 #   fix-poll   as fix                          (daily) the handoffs of fix trains that outlived their run
 # The PAT-holding jobs (open-pr, dispatch) run nothing but the commit-pinned checkout of this workflow's own commit
 # and the stdlib-only script; their inputs are other jobs' outputs, parsed strictly. Every job's only checkout of
 # this repository is at job.workflow_sha.
 #
+# FORK-ONLY(rehearsal-mode): this paragraph.
 # Fork testing (this branch only): the rehearsal publish attaches the sdist and wheel to the fork's prerelease
 # ("... (release-train rehearsal, not an official release)"); downstream fork CI installs rehearsal parents from
 # them (reusable_python_build.yml's rehearsal_parents input). Nothing goes to PyPI. Upstream go-live uses a separate
@@ -102,6 +105,7 @@ on:
       role_arn:
         description: "Optional: ARN of the OIDC role that may invoke the gateway (the fix jobs). Without it no fix agent runs."
         required: false
+      # FORK-ONLY(pr-token-dispatch-pat): fork testing passes the fork's dispatch PAT as pr_token.
       pr_token:
         description: "Optional token with Pull requests: read and write on this repository, used only by the open-pr job so the train's PRs start their CI on their own. Without it a maintainer starts each PR's CI. Fork testing reuses the fork's dispatch token; upstream uses a separate PR-only token of a bot user."
         required: false
@@ -175,6 +179,7 @@ jobs:
   plan:
     name: Plan
     needs: route
+    # FORK-ONLY(rehearsal-mode): a rehearsal plans its own release PR; live mode releases through Release: Bump.
     if: >-
       ${{ needs.route.outputs.route == 'bump' ||
       (needs.route.outputs.route == 'release' && inputs.mode == 'rehearsal') }}
@@ -384,6 +389,7 @@ jobs:
           RT_MODE: ${{ inputs.mode }}
         run: python3 workflow-tooling/.github/scripts/release_train.py release-bump
 
+  # FORK-ONLY(rehearsal-mode): the rehearsal's build.
   build:
     name: Build the release
     needs: route
@@ -450,6 +456,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  # FORK-ONLY(rehearsal-mode): the rehearsal's publish.
   publish:
     name: Publish the rehearsal release
     needs: [route, build]
@@ -536,6 +543,8 @@ jobs:
           RT_DISPATCH_TOKEN_AWS_DEADLINE: ${{ secrets.dispatch_token_aws_deadline }}
           RT_DISPATCH_REPOS: ${{ inputs.dispatch_repos }}
           RT_RELEASE_VERSION: ${{ needs.route.outputs.version }}
+          # FORK-ONLY(fork-dispatch-orgs): the seant-aws forks are dispatched in rehearsal mode only.
+          RT_MODE: ${{ inputs.mode }}
         run: python3 workflow-tooling/.github/scripts/release_train.py dispatch-children
 
   fix:
@@ -546,8 +555,8 @@ jobs:
     # The wait (at most 65 minutes) plus checkout and setup.
     timeout-minutes: 80
     permissions:
-      contents: write # push the fix agent's commit to bot/rt-bump
-      pull-requests: write # label the PR agent-modified or needs-human, and comment
+      contents: write # push the fix agent's Agent-Session commits to bot/rt-bump only (GITHUB_TOKEN: no CI starts)
+      pull-requests: write # label the PR agent-modified before that push, add needs-human, and comment on it
       id-token: write # OIDC tokens for the AWS role and the gateway
     steps:
       - name: Check the release-train script's source
@@ -599,8 +608,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 80
     permissions:
-      contents: write # push the fix agent's commit to bot/rt-bump
-      pull-requests: write # label the PR agent-modified or needs-human, and comment
+      contents: write # push the fix agent's Agent-Session commits to bot/rt-bump only (GITHUB_TOKEN: no CI starts)
+      pull-requests: write # label the PR agent-modified before that push, add needs-human, and comment on it
       id-token: write # OIDC tokens for the AWS role and the gateway
     steps:
       - name: Check the release-train script's source

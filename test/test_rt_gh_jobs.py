@@ -506,7 +506,7 @@ class TestDispatchChildren(TestCase):
         repos = frozenset({"seant-aws/openjd-cli", "seant-aws/deadline-cloud-worker-agent", "someone/else"})
         results = rt.dispatch_children(repos, "openjd-sessions", "0.18.0",
                                        {"openjobdescription": "T1", "aws-deadline": "T2"},
-                                       lambda t: DispatchApi(t, calls), sleep=lambda s: None)
+                                       lambda t: DispatchApi(t, calls), sleep=lambda s: None, mode="rehearsal")
         outcome = {r["repo"]: r["outcome"] for r in results}
         self.assertEqual(outcome, {"seant-aws/deadline-cloud-worker-agent": "dispatched",
                                    "seant-aws/openjd-cli": "dispatched", "someone/else": "refused"})
@@ -514,6 +514,14 @@ class TestDispatchChildren(TestCase):
         self.assertEqual(posts, [("T1", "/repos/seant-aws/openjd-cli/actions/workflows/release_train.yml/dispatches"),
                                  ("T2", "/repos/seant-aws/deadline-cloud-worker-agent/actions/workflows/"
                                         "release_train.yml/dispatches")])
+
+    def test_a_live_train_dispatches_no_fork(self) -> None:
+        calls: list[tuple[str, str, str]] = []
+        results = rt.dispatch_children(frozenset({"seant-aws/openjd-cli"}), "openjd-sessions", "0.18.0",
+                                       {"openjobdescription": "T1", "aws-deadline": "T2"},
+                                       lambda t: DispatchApi(t, calls), sleep=lambda s: None, mode="live")
+        self.assertEqual([r["outcome"] for r in results], ["refused"])
+        self.assertEqual(calls, [])
 
     def test_a_bad_version_dispatches_nothing(self) -> None:
         with self.assertRaises(rt.DispatchInputError):
@@ -594,6 +602,269 @@ class TestRehearsalWheels(TestCase):
 
     def test_a_wheels_requires_dist_is_read_from_its_metadata_headers(self) -> None:
         self.assertEqual(rt_wheels.wheel_requires(self.whl), ["pyyaml == 6.0.*", "openjd-other >= 1; extra == 'x'"])
+
+    def test_an_asset_without_a_sha256_digest_is_refused_before_it_is_downloaded(self) -> None:
+        downloaded: list[str] = []
+
+        def download(url: str, limit: int) -> bytes:
+            downloaded.append(url)
+            return self.data[url]
+
+        no_digest: dict[str, Any] = json.loads(json.dumps(self.good))
+        del no_digest["assets"][1]["digest"]
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(rt_wheels.WheelError,
+                                                                          "openjd_model-0.19.0.tar.gz: no sha256 digest"):
+            rt_wheels.fetch_assets(no_digest, Path(tmp), download)
+        self.assertNotIn("https://github.com/dl/openjd_model-0.19.0.tar.gz", downloaded)
+        for empty in ("", None):
+            with self.subTest(digest=empty), tempfile.TemporaryDirectory() as tmp, \
+                    self.assertRaisesRegex(rt_wheels.WheelError, "no sha256 digest"):
+                blank: dict[str, Any] = json.loads(json.dumps(self.good))
+                blank["assets"][1]["digest"] = empty
+                rt_wheels.fetch_assets(blank, Path(tmp), download)
+
+
+FIX_URL = "https://example-bucket.s3.us-west-2.amazonaws.com/trains/t/handoff/cli/pr/x.bundle?X-Amz-Signature=s"
+
+
+def fix_ctx(api: Any = None, **fields: Any) -> rt.Context:
+    args: dict[str, Any] = {"repo": REPO, "default_branch": "rt-ci", "token": "", "mode": "rehearsal",
+                            "workdir": Path("/nonexistent"), "api": api if api is not None else WriteApi(),
+                            "download": lambda u, n: b"", "fix": True}
+    args.update(fields)
+    return rt.Context(**args)
+
+
+def fix_push(**fields: Any) -> dict[str, Any]:
+    a: dict[str, Any] = {"kind": "push", "id": "t|fix|0", "branch": "bot/rt-bump", "tip": "a" * 40,
+                         "base_sha": "b" * 40, "lease": "c" * 40, "bundle_url": FIX_URL, "bundle_sha256": "d" * 64,
+                         "bundle_bytes": 10}
+    a.update(fields)
+    return a
+
+
+class TestFixPhaseAllowlist(TestCase):
+    """A fix job may write only the bump branch: push and open_or_update_pr of bot/rt-bump, pr_status, comment."""
+
+    def test_the_fix_actions_on_the_bump_branch_are_allowed(self) -> None:
+        ctx = fix_ctx()
+        allowed: list[dict[str, Any]] = [
+            fix_push(),
+            {"kind": "open_or_update_pr", "id": "t|fix|1", "branch": "bot/rt-bump", "base": "rt-ci", "title": "t",
+             "body": "b", "labels": ["agent-modified"]},
+            {"kind": "pr_status", "id": "t|fix|2", "number": 12, "branch": "bot/rt-bump", "tip": "a" * 40},
+            {"kind": "comment", "id": "t|fix|3", "number": 12, "body": "hi"}]
+        for action in allowed:
+            with self.subTest(kind=action["kind"]):
+                self.assertEqual(rt.validate(action, ctx)["kind"], action["kind"])
+
+    def test_every_other_kind_is_refused(self) -> None:
+        ctx = fix_ctx()
+        refused: list[dict[str, Any]] = [
+            {"kind": "create_tag_and_prerelease", "id": "t|fix|0", "tag": "1.2.3", "sha": "a" * 40,
+             "title": f"1.2.3 {rt.REHEARSAL_SUFFIX}", "notes": "n"},
+            {"kind": "dispatch_workflow", "id": "t|fix|0", "workflow": "release_bump.yml", "ref": "rt-ci", "inputs": {}}]
+        for action in refused:
+            with self.subTest(kind=action["kind"]), \
+                    self.assertRaisesRegex(rt.Refused, f"{action['kind']}: a fix may do only "):
+                rt.validate(action, ctx)
+
+    def test_any_branch_but_the_bump_branch_is_refused(self) -> None:
+        ctx = fix_ctx()
+        for branch in ("bot/release-1.2.3", "bot/rt-bump-2", "bot/other"):
+            for action in (fix_push(branch=branch),
+                           {"kind": "open_or_update_pr", "id": "t|fix|1", "branch": branch, "base": "rt-ci",
+                            "title": "t", "body": "b"},
+                           {"kind": "pr_status", "id": "t|fix|2", "number": 12, "branch": branch, "tip": "a" * 40}):
+                with self.subTest(kind=action["kind"], branch=branch), \
+                        self.assertRaisesRegex(rt.Refused, f"a fix may write only bot/rt-bump, not '{branch}'"):
+                    rt.validate(action, ctx)
+
+    def test_a_fix_push_needs_its_lease(self) -> None:
+        action = fix_push()
+        del action["lease"]
+        with self.assertRaisesRegex(rt.Refused, "push: a fix push needs the lease"):
+            rt.validate(action, fix_ctx())
+
+    def test_the_gateway_path_keeps_its_wider_set(self) -> None:
+        # Not a fix job: another bot branch and a rehearsal tag are still validated as before.
+        ctx = fix_ctx(fix=False)
+        self.assertEqual(rt.validate(fix_push(branch="bot/other"), ctx)["branch"], "bot/other")
+        self.assertEqual(rt.validate({"kind": "create_tag_and_prerelease", "id": "t|0", "tag": "1.2.3", "sha": "a" * 40,
+                                      "title": f"1.2.3 {rt.REHEARSAL_SUFFIX}", "notes": "n"}, ctx)["tag"], "1.2.3")
+
+    def test_a_fix_comment_must_be_on_the_bump_pr(self) -> None:
+        class ReleasePrApi(WriteApi):
+            def __call__(self, method: str, path: str, body: Any = None) -> Any:
+                if method == "GET" and path.endswith("/pulls/13"):
+                    return open_pr_state(number=13, head={"ref": "bot/release-1.2.3", "sha": HEAD,
+                                                          "repo": {"full_name": REPO}})
+                return super().__call__(method, path, body)
+
+        api = ReleasePrApi()
+        (result,) = rt.execute([{"kind": "comment", "id": "t|fix|3", "number": 13, "body": "hi"}], fix_ctx(api))
+        self.assertFalse(result["ok"])
+        self.assertIn("PR #13 is from bot/release-1.2.3, not bot/rt-bump", result["error"])
+        self.assertEqual(api.comments, [])
+
+    def test_the_fix_jobs_run_their_handoffs_in_fix_mode(self) -> None:
+        for command, env in (("fix", {"RT_FIX_PR": "12", "RT_FIX_HEAD_SHA": HEAD, "RT_FIX_RUN_ID": "991"}),
+                             ("fix-poll", {})):
+            seen: list[rt.Context] = []
+
+            def converse(ctx: rt.Context, call: Any, **kw: Any) -> rt.Conversation:
+                seen.append(ctx)
+                return rt.Conversation(plan={})
+
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ, {"RT_MODE": "rehearsal", "GITHUB_REPOSITORY": REPO, "GITHUB_TOKEN": "gh",
+                                                 "RT_GATEWAY_FUNCTION": "rt-train-gateway",
+                                                 "RT_GATEWAY_AUDIENCE": "rt-train-gateway",
+                                                 "GITHUB_REF": "refs/heads/rt-ci", "RUNNER_TEMP": tmp,
+                                                 "GITHUB_STEP_SUMMARY": "", **env}), \
+                    mock.patch.object(rt, "github_api", lambda token, base="": PrApi()), \
+                    mock.patch.object(rt, "converse", converse), mock.patch("builtins.print"):
+                self.assertEqual(rt.GH_COMMANDS[command](), 0)
+                self.assertEqual([(c.fix, c.token) for c in seen], [(True, "gh")])
+
+
+class FixPushApi:
+    """GitHub for a fix push: the open bump PR, its labels, and where the bump branch was when it was labelled."""
+
+    def __init__(self, origin: Path, head_repo: str = REPO) -> None:
+        self.origin = origin
+        self.head_repo = head_repo
+        self.calls: list[tuple[str, str, Any]] = []
+        self.labelled_at: list[str] = []
+
+    def __call__(self, method: str, path: str, body: Any = None) -> Any:
+        self.calls.append((method, path, body))
+        base = f"/repos/{REPO}"
+        if method == "GET" and path.startswith(f"{base}/pulls?"):
+            return [open_pr_state(head={"ref": "bot/rt-bump", "sha": HEAD, "repo": {"full_name": self.head_repo}})]
+        if method == "GET" and path == f"{base}/labels/agent-modified":
+            raise rt.ApiError(404, "Not Found")
+        if method == "POST" and path == f"{base}/labels":
+            return {}
+        if method == "POST" and path == f"{base}/issues/12/labels":
+            self.labelled_at.append(sh(self.origin, "rev-parse", "refs/heads/bot/rt-bump"))
+            return []
+        raise AssertionError((method, path))
+
+
+class TestFixPush(TestCase):
+    """A fix train's push: only the agent's commits on the gated bump, after the PR is labelled agent-modified."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.origin = self.tmp / "origin.git"
+        sh(self.tmp, "init", "--quiet", "--bare", "-b", "rt-ci", str(self.origin))
+        self.work = init_repo(self.tmp / "work", "rt-ci")
+        self.base = commit(self.work, {"pyproject.toml": "x\n", "src.py": "a\n"}, "init")
+        sh(self.work, "push", "--quiet", str(self.origin), "rt-ci")
+        sh(self.work, "switch", "--quiet", "-c", "bot/rt-bump")
+        self.bump = commit(self.work, {"pyproject.toml": "y\n"}, "feat!: Require openjd-model 0.19", bot=True)
+        sh(self.work, "push", "--quiet", str(self.origin), "bot/rt-bump")
+
+    def agent(self, message: str = "fix: adapt to openjd-model 0.19\n\nAgent-Session: s1") -> str:
+        return commit(self.work, {"src.py": f"{message[:20]}\n"}, message, bot=True)
+
+    def action(self) -> tuple[dict[str, Any], bytes]:
+        tip = sh(self.work, "rev-parse", "HEAD")
+        out = self.tmp / f"{tip}.bundle"
+        sh(self.work, "bundle", "create", "--quiet", str(out), "refs/heads/bot/rt-bump", f"^{self.base}")
+        data = out.read_bytes()
+        return fix_push(tip=tip, base_sha=self.base, lease=self.bump, bundle_sha256=hashlib.sha256(data).hexdigest(),
+                        bundle_bytes=len(data)), data
+
+    def run_push(self, api: FixPushApi) -> dict[str, Any]:
+        action, data = self.action()
+        workdir = self.tmp / "wd"
+        workdir.mkdir(exist_ok=True)
+        ctx = fix_ctx(api, workdir=workdir, download=lambda u, n: data, remote_url=str(self.origin))
+        (result,) = rt.execute([action], ctx)
+        return result
+
+    def remote(self) -> str:
+        return sh(self.origin, "rev-parse", "refs/heads/bot/rt-bump")
+
+    def test_the_agents_commits_are_pushed_after_the_pr_is_labelled_agent_modified(self) -> None:
+        self.agent()
+        tip = self.agent("test: cover it\n\nSigned-off-by: a\nAgent-Session: s1")
+        api = FixPushApi(self.origin)
+        result = self.run_push(api)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.remote(), tip)
+        # Labelled once, while the branch still held the gated bump: CI's next run sees an agent-modified PR.
+        self.assertEqual(api.labelled_at, [self.bump])
+        self.assertIn(("POST", f"/repos/{REPO}/issues/12/labels", {"labels": ["agent-modified"]}), api.calls)
+
+    def test_a_commit_without_an_agent_session_trailer_is_refused_unpushed_and_unlabelled(self) -> None:
+        self.agent()
+        self.agent("fix: a commit the agent did not sign\n\nSigned-off-by: a")
+        api = FixPushApi(self.origin)
+        result = self.run_push(api)
+        self.assertFalse(result["ok"])
+        self.assertRegex(result["error"], r"push: commit [0-9a-f]{12} has no Agent-Session trailer")
+        self.assertEqual(self.remote(), self.bump)
+        self.assertEqual(api.labelled_at, [])
+
+    def test_a_trailer_only_in_the_body_text_does_not_count(self) -> None:
+        self.agent("fix: x\n\nThe message mentions Agent-Session: s1 inline.")
+        result = self.run_push(FixPushApi(self.origin))
+        self.assertFalse(result["ok"])
+        self.assertIn("has no Agent-Session trailer", result["error"])
+        self.assertEqual(self.remote(), self.bump)
+
+    def test_a_push_with_no_agent_commit_is_refused(self) -> None:
+        result = self.run_push(FixPushApi(self.origin))
+        self.assertFalse(result["ok"])
+        self.assertIn("push: a fix push must add the agent's commits on top of the lease", result["error"])
+
+    def test_without_this_repositorys_open_bump_pr_nothing_is_pushed(self) -> None:
+        self.agent()
+        api = FixPushApi(self.origin, head_repo="someone/fork")
+        result = self.run_push(api)
+        self.assertFalse(result["ok"])
+        self.assertIn(f"push: no open bot/rt-bump PR of {REPO} to label agent-modified", result["error"])
+        self.assertEqual(self.remote(), self.bump)
+        self.assertEqual(api.labelled_at, [])
+
+
+class ReleaseBumpApi:
+    def __init__(self, open_prs: list[dict[str, Any]]) -> None:
+        self.open_prs = open_prs
+        self.calls: list[tuple[str, str]] = []
+
+    def __call__(self, method: str, path: str, body: Any = None) -> Any:
+        self.calls.append((method, path))
+        if (method, path) == ("GET", f"/repos/{REPO}"):
+            return {"default_branch": "rt-ci"}
+        if method == "GET" and path.startswith(f"/repos/{REPO}/pulls?"):
+            return self.open_prs
+        if method == "POST" and path.endswith("/dispatches"):
+            return None
+        raise AssertionError((method, path))
+
+
+class TestReleaseBump(TestCase):
+    def run_it(self, open_prs: list[dict[str, Any]]) -> ReleaseBumpApi:
+        api = ReleaseBumpApi(open_prs)
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "GITHUB_TOKEN": "t", "RT_MODE": "live",
+                                          "GITHUB_STEP_SUMMARY": ""}), \
+                mock.patch.object(rt, "github_api", lambda token, base="": api), mock.patch("builtins.print"):
+            self.assertEqual(rt.run_release_bump(), 0)
+        return api
+
+    def test_an_open_bump_pr_of_this_repository_holds_the_release(self) -> None:
+        api = self.run_it([{"head": {"ref": "bump/0.19.0", "repo": {"full_name": REPO}}}])
+        self.assertFalse(any(m == "POST" for m, _ in api.calls))
+
+    def test_a_forks_bump_branch_pr_does_not_hold_the_release(self) -> None:
+        for head_repo in ({"full_name": "someone/fork"}, None):
+            with self.subTest(head_repo=head_repo):
+                api = self.run_it([{"head": {"ref": "bump/0.19.0", "repo": head_repo}}])
+                self.assertIn(("POST", f"/repos/{REPO}/actions/workflows/release_bump.yml/dispatches"), api.calls)
 
 
 if __name__ == "__main__":

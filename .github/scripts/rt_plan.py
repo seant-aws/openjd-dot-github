@@ -42,6 +42,7 @@ __all__ = ["PlanResult", "plan_job", "run"]
 _USER_AGENT: str = "openjd-release-train (+https://github.com/OpenJobDescription)"
 _BOT_CONFIG: tuple[str, ...] = ("-c", f"user.name={rt.BOT_LOGIN}", "-c", f"user.email={rt.BOT_EMAIL}",
                                 "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false")
+# FORK-ONLY(rehearsal-mode): the rehearsal release PR's footer.
 _RELEASE_FOOTER: str = ("Release PR opened by the release train for a **fork rehearsal** of the {package} release flow "
                         "(release-train rehearsal, not an official release). Changes since `{tag}`. Once merged, the "
                         "train tags the merge commit on this fork and creates a prerelease GitHub Release with the "

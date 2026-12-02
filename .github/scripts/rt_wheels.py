@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 #
+# FORK-ONLY(rehearsal-parents): this whole module.
 # Fork testing only (rehearsal mode): the wheel source for a downstream repository's CI. A rehearsal release is never
 # on PyPI; the GitHub-first train's publish job attaches its sdist and wheel(s) to the fork's prerelease, titled
 # "X.Y.Z (release-train rehearsal, not an official release)". This downloads, for each rehearsal parent (owner/repo),
@@ -71,8 +72,11 @@ def _check_asset(asset: dict[str, Any]) -> tuple[str, str, int, str]:
     size: Any = asset.get("size")
     if type(size) is not int or not 0 < size <= MAX_ASSET_BYTES:
         raise WheelError(f"{name}: bad size")
+    # GitHub reports every asset's sha256; one without it cannot be checked, so it is not installed.
     digest: str = str(asset.get("digest") or "")
-    if digest and not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+    if not digest:
+        raise WheelError(f"{name}: no sha256 digest")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise WheelError(f"{name}: unexpected digest {digest[:80]!r}")
     return name, url, size, digest
 
@@ -85,7 +89,7 @@ def fetch_one(asset: dict[str, Any], download: Callable[[str, int], bytes]) -> t
     data: bytes = download(url, size)
     if len(data) != size:
         raise WheelError(f"{name}: got {len(data)} bytes, not {size}")
-    if digest and digest != f"sha256:{hashlib.sha256(data).hexdigest()}":
+    if digest != f"sha256:{hashlib.sha256(data).hexdigest()}":
         raise WheelError(f"{name}: the sha256 digest does not match the release's")
     return name, data
 

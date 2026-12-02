@@ -136,6 +136,7 @@ def resolve_targets(parents: list[Parent], mode: str, sources: Sources) -> tuple
             continue
         pypi: str | None = sources.pypi_latest(parent.package)
         best: Target | None = Target(parent.package, pypi, parent.kind, "pypi") if pypi else None
+        # FORK-ONLY(rehearsal-mode): a rehearsal parent's fork prerelease.
         if mode == "rehearsal" and parent.repo:
             release: dict[str, Any] | None = rt_wheels.newest_rehearsal(sources.releases(parent.repo))
             if release is not None and (best is None or _newer(str(release["tag_name"]), best.version)):

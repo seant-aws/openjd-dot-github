@@ -133,6 +133,17 @@ class TestTokenIsolation(TestCase):
     def test_the_dispatch_targets_come_from_the_callers_input(self) -> None:
         env = _children(GH.step("dispatch", "Dispatch the downstream release trains")["env"])
         self.assertEqual(_scalar(env["RT_DISPATCH_REPOS"]), "${{ inputs.dispatch_repos }}")
+        # The mode only gates the fork targets (FORK-ONLY): a live train never dispatches a seant-aws fork.
+        self.assertEqual(_scalar(env["RT_MODE"]), "${{ inputs.mode }}")
+
+    def test_the_fix_jobs_push_with_the_jobs_github_token_and_hold_no_other_secret(self) -> None:
+        for job, step in (("fix", "Ask the gateway's fix phase and do its handoffs"),
+                          ("fix-poll", "Do the fix trains' handoffs")):
+            with self.subTest(job=job):
+                env = _children(GH.step(job, step)["env"])
+                self.assertEqual(_scalar(env["GITHUB_TOKEN"]), "${{ github.token }}")
+                self.assertEqual(sorted(set(re.findall(r"secrets\.[A-Za-z0-9_]+", _body(GH.job(job))))),
+                                 ["secrets.role_arn"])
 
 
 class TestRouting(TestCase):

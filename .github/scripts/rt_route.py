@@ -6,10 +6,12 @@
 #                                   trains (fix_poll) when the caller passes the AWS role, and the plan job checks the
 #                                   weekly release
 #   push to the default branch      the merge of this repository's bot/rt-bump PR: release; a rehearsal's
-#                                   `chore(release): X.Y.Z (#N)` whose tag X.Y.Z does not exist yet: publish; any
+#                                   `chore(release): X.Y.Z (#N)` that is the merge of this repository's own
+#                                   bot/release-X.Y.Z PR and whose tag X.Y.Z does not exist yet: publish; any
 #                                   other push: bump (replan against the new default branch)
-#   workflow_run "Release: Publish" live mode, a success of this repository's own release branch: publish (the
-#                                   children's dispatch; the repository's own workflow published)
+#   workflow_run "Release: Publish" live mode, a success of this repository's own release_publish.yml (on push or
+#                                   workflow_dispatch) of its release branch: publish (the children's dispatch; the
+#                                   repository's own workflow published)
 #   workflow_run <ci_workflow>      a failed pull_request run of this repository's own open bot/rt-bump PR that only
 #                                   the train has touched (no agent-modified or needs-human label, every commit the
 #                                   Actions bot's without an Agent-Session trailer) at the PR's current head: fix
@@ -28,10 +30,14 @@ from typing import Any, Callable
 
 import release_train as rt
 
-__all__ = ["Route", "route", "outputs", "ENGINE", "PUBLISH_WORKFLOW"]
+__all__ = ["Route", "route", "outputs", "ENGINE", "PUBLISH_WORKFLOW", "PUBLISH_WORKFLOW_PATH"]
 
 ENGINE: str = "github"
 PUBLISH_WORKFLOW: str = "Release: Publish"
+# The repositories' own Release: Publish (release_publish.yml), which runs on a push to the release branch or a
+# maintainer's dispatch. A workflow's name is free text any workflow file can claim; its path and event are not.
+PUBLISH_WORKFLOW_PATH: str = ".github/workflows/release_publish.yml"
+PUBLISH_EVENTS = frozenset({"push", "workflow_dispatch"})
 RELEASE_SUBJECT = re.compile(r"chore\(release\): ([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}) \(#[0-9]+\)")
 KINDS = frozenset({"bump", "release", "publish", "fix", "none"})
 
@@ -56,19 +62,31 @@ def _truthy(value: str) -> bool:
     return value.strip().lower() == "true"
 
 
+def _merged_heads(pulls: Any, repo: str) -> list[str]:
+    """The head branches of the merged PRs of this repository (not a fork's) that `/commits/{sha}/pulls` names."""
+    heads: list[str] = []
+    for pull in pulls if isinstance(pulls, list) else []:
+        if not isinstance(pull, dict):
+            continue
+        head: dict[str, Any] = pull.get("head") or {}
+        if pull.get("merged_at") and str((head.get("repo") or {}).get("full_name", "")).lower() == repo.lower():
+            heads.append(str(head.get("ref", "")))
+    return heads
+
+
 def _push(event: dict[str, Any], repo: str, mode: str, api: Callable[..., Any]) -> Route:
     sha: str = str(event.get("after", ""))
     if not rt.SHA.fullmatch(sha):
         return _none("the push names no commit")
     pulls: Any = api("GET", f"/repos/{repo}/commits/{sha}/pulls")
-    for pull in pulls if isinstance(pulls, list) else []:
-        head: dict[str, Any] = pull.get("head") or {}
-        if pull.get("merged_at") and head.get("ref") == rt.BUMP_BRANCH \
-                and str((head.get("repo") or {}).get("full_name", "")).lower() == repo.lower():
-            return Route("release", sha=sha)
+    merged: list[str] = _merged_heads(pulls, repo)
+    if rt.BUMP_BRANCH in merged:
+        return Route("release", sha=sha)
     subject: str = str((event.get("head_commit") or {}).get("message", "")).split("\n", 1)[0].strip()
     match = RELEASE_SUBJECT.fullmatch(subject)
-    if match is not None and mode == "rehearsal":
+    # FORK-ONLY(rehearsal-mode): the rehearsal publishes itself. The subject alone is anyone's to write: only the
+    # merge of this repository's own bot/release-X.Y.Z PR for that version publishes.
+    if match is not None and mode == "rehearsal" and f"bot/release-{match.group(1)}" in merged:
         version: str = match.group(1)
         try:
             api("GET", f"/repos/{repo}/git/ref/tags/{version}")
@@ -83,6 +101,8 @@ def _live_publish(run: dict[str, Any], repo: str, release_branch: str, api: Call
     if run.get("conclusion") != "success" or str((run.get("head_repository") or {}).get("full_name", "")).lower() \
             != repo.lower() or run.get("head_branch") != release_branch:
         return _none(f"the {PUBLISH_WORKFLOW} run did not succeed for this repository's {release_branch}")
+    if run.get("path") != PUBLISH_WORKFLOW_PATH or run.get("event") not in PUBLISH_EVENTS:
+        return _none(f"the {PUBLISH_WORKFLOW} run is not {PUBLISH_WORKFLOW_PATH} on push or workflow_dispatch")
     head: str = str(run.get("head_sha", ""))
     tags: Any = api("GET", f"/repos/{repo}/tags?per_page=20")
     for tag in tags if isinstance(tags, list) else []:
