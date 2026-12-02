@@ -10,13 +10,15 @@ import hashlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any
 from unittest import TestCase, main as unittest_main, mock
 
-from rt_helpers import commit, init_repo, sh
+from rt_helpers import SCRIPTS, commit, init_repo, sh
 
 import release_train as rt
 import rt_wheels
@@ -865,6 +867,26 @@ class TestReleaseBump(TestCase):
             with self.subTest(head_repo=head_repo):
                 api = self.run_it([{"head": {"ref": "bump/0.19.0", "repo": head_repo}}])
                 self.assertIn(("POST", f"/repos/{REPO}/actions/workflows/release_bump.yml/dispatches"), api.calls)
+
+
+class TestScriptEntryPoint(TestCase):
+    """The jobs run `python release_train.py <command>`, so the script is __main__ while the rt_* modules import
+    release_train: both must be one module, or `except rt.ApiError` in an rt_* module misses the script's errors."""
+
+    def test_rt_modules_see_the_running_script_when_run_as_main(self) -> None:
+        driver: str = (
+            "import runpy, sys\n"
+            f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+            "sys.argv = ['release_train.py']\n"
+            "try:\n"
+            f"    runpy.run_path({str(SCRIPTS / 'release_train.py')!r}, run_name='__main__')\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "import rt_route\n"
+            "print(rt_route.rt.__name__, rt_route.rt.ApiError.__module__)\n"
+        )
+        out = subprocess.run([sys.executable, "-c", driver], check=True, capture_output=True, text=True)
+        self.assertEqual(out.stdout.strip(), "__main__ __main__")
 
 
 if __name__ == "__main__":

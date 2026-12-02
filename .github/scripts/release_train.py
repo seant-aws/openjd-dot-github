@@ -1956,4 +1956,8 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # The jobs run this file as a script, and the rt_* modules `import release_train`: without the alias that import
+    # loads a second copy whose ApiError is another class, so their `except rt.ApiError` misses this script's errors
+    # (a route's 404 for a not-yet-created tag failed the job instead of routing to publish).
+    sys.modules.setdefault("release_train", sys.modules[__name__])
     sys.exit(main(sys.argv))
