@@ -441,6 +441,53 @@ class TestFix(TestCase):
         self.assertEqual(api.comments, [{"body": "hi"}])
 
 
+    def test_the_first_wait_carries_the_fix_train_id(self) -> None:
+        # A train that has no ledger yet is busy only while the run names it in `advanced` (gateway busy()).
+        gw = FakeGateway([{"status": "started", "train_id": "rt-fix-cli-bbbbbbbbbbbb", "actions": [],
+                           "wait": {"busy": True, "trains": ["rt-fix-cli-bbbbbbbbbbbb"], "reason": "started"}}])
+        ctx = rt.Context(repo=REPO, default_branch="rt-ci", token="", mode="rehearsal", workdir=Path("."),
+                         api=WriteApi(), download=lambda u, n: b"")
+        rt.converse(ctx, gw, wait_s=600, poll_s=1, now=lambda: 0.0, sleep=lambda s: None,
+                    first=rt.fix_request("rehearsal", "12", HEAD, "991"), repoll=False)
+        self.assertEqual(gw.payloads[1]["phase"], "wait")
+        self.assertEqual(gw.payloads[1]["advanced"], ["rt-fix-cli-bbbbbbbbbbbb"])
+
+    def test_a_refused_fix_is_a_notice_and_a_started_one_says_nothing(self) -> None:
+        refused = rt.Conversation(plan={"status": "refused", "reason": "the CI run did not fail", "train_id": ""})
+        self.assertEqual(rt.fix_notice(refused), "::notice::fix refused: the CI run did not fail")
+        for status in ("started", "exists", ""):
+            with self.subTest(status=status):
+                self.assertEqual(rt.fix_notice(rt.Conversation(plan={"status": status, "reason": "r"})), "")
+
+    def _run_fix_env(self, tmp: str) -> dict[str, str]:
+        return {"RT_MODE": "rehearsal", "RT_FIX_PR": "12", "RT_FIX_HEAD_SHA": HEAD, "RT_FIX_RUN_ID": "991",
+                "GITHUB_REPOSITORY": REPO, "GITHUB_TOKEN": "t", "RT_GATEWAY_FUNCTION": "rt-train-gateway",
+                "RT_GATEWAY_AUDIENCE": "rt-train-gateway", "GITHUB_REF": "refs/heads/rt-ci", "RUNNER_TEMP": tmp,
+                "GITHUB_STEP_SUMMARY": ""}
+
+    def test_a_refused_fix_does_not_fail_the_job(self) -> None:
+        reply = {"status": "refused", "reason": "the PR is not open", "train_id": "", "actions": [],
+                 "wait": {"busy": False, "trains": [], "reason": ""}}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, self._run_fix_env(tmp)), \
+                mock.patch.object(rt, "github_api", lambda token, base="": PrApi()), \
+                mock.patch.object(rt, "id_token", lambda audience: "a.b.c"), \
+                mock.patch.object(rt, "invoke", lambda f, payload, w: reply), \
+                mock.patch("builtins.print") as printed:
+            self.assertEqual(rt.run_fix(), 0)
+        self.assertIn(mock.call("::notice::fix refused: the PR is not open"), printed.call_args_list)
+
+    def test_a_gateway_error_fails_the_job(self) -> None:
+        def refuse(function: str, payload: dict[str, Any], workdir: Path) -> dict[str, Any]:
+            raise rt.GatewayError("the gateway refused: refusing: phase fix needs a workflow_run event, not push")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, self._run_fix_env(tmp)), \
+                mock.patch.object(rt, "github_api", lambda token, base="": PrApi()), \
+                mock.patch.object(rt, "id_token", lambda audience: "a.b.c"), \
+                mock.patch.object(rt, "invoke", refuse), mock.patch("builtins.print") as printed:
+            self.assertEqual(rt.run_fix(), 1)
+        self.assertTrue(any("::error::the gateway refused" in str(c) for c in printed.call_args_list))
+
+
 class DispatchApi:
     def __init__(self, token: str, calls: list[tuple[str, str, str]]) -> None:
         self.token = token

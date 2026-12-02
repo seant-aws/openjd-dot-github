@@ -366,6 +366,28 @@ class TestPush(Repos):
         self.assertEqual(self.remote_branch(), second["tip"])
 
 
+    def test_a_lease_must_be_a_commit_id(self) -> None:
+        with self.assertRaisesRegex(rt.Refused, "push: lease must be a 40-hex commit id"):
+            rt.validate({**self.bundle(), "lease": "main"}, self.ctx)
+
+    def test_a_leased_push_replaces_only_the_leased_head(self) -> None:
+        # A fix train's agent commit sits on the bump it gated (lease = that bump's head): a branch the bump job
+        # rebuilt meanwhile is left alone.
+        first = self.bundle()
+        rt.do_push(first, self.ctx)
+        (self.work / "more.txt").write_text("more\n")
+        sh(self.work, "add", "more.txt")
+        sh(self.work, "commit", "-qm", "fix: the agent's fix")
+        second = self.bundle()
+        with self.assertRaisesRegex(rt.Refused, "push: .* is at .*, not the lease"):
+            rt.do_push({**second, "lease": "c" * 40}, self.ctx)
+        self.assertEqual(self.remote_branch(), first["tip"])
+        self.assertTrue(rt.do_push({**second, "lease": first["tip"]}, self.ctx)["pushed"])
+        self.assertEqual(self.remote_branch(), second["tip"])
+        # Already there: a repeated handoff is a no-op, the lease is moot.
+        self.assertFalse(rt.do_push({**second, "lease": first["tip"]}, self.ctx)["pushed"])
+
+
 class TestPullRequests(Repos):
     def test_open_then_update_and_label(self) -> None:
         self.ctx.pushed[BRANCH] = "a" * 40

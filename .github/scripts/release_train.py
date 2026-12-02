@@ -34,6 +34,7 @@
 #                                   check its size and sha256, fetch it, check the tip, that the base is on the
 #                                   default branch and that the diff touches no guarded path, then push only
 #                                   refs/heads/bot/<name>, with an exact lease on what that branch holds now
+#                                   (an action's `lease`, a fix train's gated head: the branch must be there)
 #        open_or_update_pr          open the PR from that bot branch into the default branch (or update the open
 #                                   one), add the train's labels, wait until GitHub reports the pushed head
 #        pr_status                  read a bot PR's state (merge detection)
@@ -254,6 +255,8 @@ def validate(action: Any, ctx: Context) -> dict[str, Any]:
             raise Refused("push: the bundle URL must be an https S3 URL")
         if not SHA256.fullmatch(_str(action, "bundle_sha256", 64)):
             raise Refused("push: bundle_sha256 must be 64 hex characters")
+        if "lease" in action:
+            _sha(action, "lease")
         size: Any = action.get("bundle_bytes")
         if not isinstance(size, int) or isinstance(size, bool) or not 0 < size <= MAX_BUNDLE_BYTES:
             raise Refused(f"push: bundle_bytes must be between 1 and {MAX_BUNDLE_BYTES}")
@@ -398,6 +401,10 @@ def do_push(action: dict[str, Any], ctx: Context) -> dict[str, Any]:
     ref: str = f"refs/heads/{branch}"
     remote: str = _remote_head(ctx, ref)
     pushed: bool = remote != tip
+    lease: str = str(action.get("lease") or "")
+    if pushed and lease and remote != lease:
+        # A fix train's commits sit on the bump it gated (the lease): a branch rebuilt since is not replaced.
+        raise Refused(f"push: {branch} is at {remote[:12] or '(absent)'}, not the lease {lease[:12]}")
     if pushed:
         # Exact lease on what the branch holds now (absent, or an earlier train's push): nothing else is replaced.
         git(ctx.git_dir, "push", "--porcelain", "--no-verify", "--no-follow-tags", f"--force-with-lease={ref}:{remote}",
@@ -711,7 +718,9 @@ def converse(ctx: Context, call: Callable[[dict[str, Any]], dict[str, Any]], *, 
     plan: dict[str, Any] = call(first if first is not None else {"phase": "plan", "mode": ctx.mode, **weekly})
     conv: Conversation = Conversation(plan=plan)
     after: str = ""
-    advanced: list[str] = []
+    # A fix reply names the train it started (or found): until that train has a ledger, the gateway counts it busy
+    # only while the run names it in `advanced`, so the first wait already carries it.
+    advanced: list[str] = [str(plan["train_id"])] if isinstance(plan.get("train_id"), str) and plan["train_id"] else []
     repolled: bool = False
     failures: int = 0
     while True:
@@ -1668,6 +1677,14 @@ def fix_request(mode: str, pr: str, head_sha: str, run_id: str) -> dict[str, Any
     return {"phase": "fix", "mode": mode, "pr": int(pr), "head_sha": head_sha, "ci_run_id": int(run_id)}
 
 
+def fix_notice(conv: Conversation) -> str:
+    """The job annotation for a fix the gateway refused (its PR or CI run did not check out): a notice, since the
+    job did what it should; a malformed request or a refused token raises GatewayError instead and fails the job."""
+    if str(conv.plan.get("status", "")) != "refused":
+        return ""
+    return f"::notice::fix refused: {str(conv.plan.get('reason') or 'no reason given')[:500]}"
+
+
 def _run_fix(first_of: Callable[[str], dict[str, Any]]) -> int:
     mask_gateway(os.environ.get("RT_GATEWAY_FUNCTION", ""))
     mode: str = os.environ.get("RT_MODE", "")
@@ -1711,6 +1728,9 @@ def _run_fix(first_of: Callable[[str], dict[str, Any]]) -> int:
     if summary_path:
         with open(summary_path, "a", encoding="utf-8") as f:
             f.write(text)
+    notice: str = fix_notice(conv)
+    if notice:
+        print(notice)
     for r in conv.results:
         if not r["ok"]:
             print(f"::warning::{r['id']}: {r.get('error', '')}")
