@@ -53,6 +53,12 @@
 #       with: {mode: "${{ vars.RELEASE_TRAIN_MODE }}", node: cli, parents: "...", ci_workflow: "Code Quality",
 #              release: "${{ inputs.release == true }}"}
 #       secrets: {role_arn: "${{ secrets.RELEASE_TRAIN_ROLE }}", pr_token: "${{ secrets.RELEASE_TRAIN_PR_TOKEN }}"}
+#
+# FORK-ONLY(rehearsal-mode): this paragraph.
+# Fork testing (this branch only): the rehearsal's build and publish jobs attach the sdist and wheel to the fork's
+# prerelease ("... (release-train rehearsal, not an official release)"); downstream fork CI installs rehearsal parents
+# from them (reusable_python_build.yml's rehearsal_parents input). Nothing goes to PyPI. Upstream go-live uses a
+# separate PR-only token owned by a bot user for pr_token, never the dispatch token.
 
 name: Release train
 
@@ -60,7 +66,8 @@ on:
   workflow_call:
     inputs:
       mode:
-        description: "The train's mode, from the caller's RELEASE_TRAIN_MODE variable. Only live runs; any other value runs nothing. The gateway refuses a fix request whose mode differs from the repository's."
+        # FORK-ONLY(rehearsal-mode): rehearsal too, on this fork-testing branch.
+        description: "The train's mode, from the caller's RELEASE_TRAIN_MODE variable: live, or rehearsal for fork testing. Any other value runs nothing. The gateway refuses a fix request whose mode differs from the repository's."
         required: true
         type: string
       release_branch:
@@ -189,7 +196,10 @@ jobs:
   plan:
     name: Plan
     needs: route
-    if: ${{ needs.route.outputs.route == 'bump' }}
+    # FORK-ONLY(rehearsal-mode): a rehearsal plans its own release PR; live mode releases through Release: Bump.
+    if: >-
+      ${{ needs.route.outputs.route == 'bump' ||
+      (needs.route.outputs.route == 'release' && inputs.mode == 'rehearsal') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -396,12 +406,129 @@ jobs:
           RT_MODE: ${{ inputs.mode }}
         run: python3 workflow-tooling/.github/scripts/release_train.py release-bump
 
+  # FORK-ONLY(rehearsal-mode): the rehearsal's build.
+  build:
+    name: Build the release
+    needs: route
+    if: ${{ inputs.mode == 'rehearsal' && needs.route.outputs.route == 'publish' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read # check out the merged release commit
+    outputs:
+      manifest_sha256: ${{ steps.build.outputs.manifest_sha256 }}
+    steps:
+      - name: Check the release-train script's source
+        env:
+          RT_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          RT_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if ! [[ "$RT_WORKFLOW_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] ||
+             ! [[ "$RT_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The job context does not name this workflow's repository and commit; the release-train script has no trusted source."
+            exit 1
+          fi
+          echo "The release-train script comes from $RT_WORKFLOW_REPOSITORY at $RT_WORKFLOW_SHA, this workflow's own commit."
+
+      - name: Check out the release-train script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: workflow-tooling
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+          submodules: false
+
+      - name: Check out the release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.route.outputs.sha }}
+          path: repo
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+
+      - name: Set up uv 0.13.4
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.4"
+
+      # The version comes from the routed tag-to-be (SETUPTOOLS_SCM_PRETEND_VERSION); maturin builds the model's
+      # Rust bindings with the runner's toolchain into an abi3 Linux wheel.
+      - name: Build the sdist and wheel
+        id: build
+        env:
+          RT_VERSION: ${{ needs.route.outputs.version }}
+          RT_SHA: ${{ needs.route.outputs.sha }}
+          RT_REPO_DIR: repo
+          RT_DIST_DIR: ${{ runner.temp }}/rt-dist
+        run: python3 workflow-tooling/.github/scripts/release_train.py build
+
+      - name: Upload the dists
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rt-dist
+          path: ${{ runner.temp }}/rt-dist
+          retention-days: 1
+          if-no-files-found: error
+
+  # FORK-ONLY(rehearsal-mode): the rehearsal's publish.
+  publish:
+    name: Publish the rehearsal release
+    needs: [route, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write # the X.Y.Z tag, the prerelease and its assets
+    steps:
+      - name: Check the release-train script's source
+        env:
+          RT_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          RT_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if ! [[ "$RT_WORKFLOW_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] ||
+             ! [[ "$RT_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The job context does not name this workflow's repository and commit; the release-train script has no trusted source."
+            exit 1
+          fi
+          echo "The release-train script comes from $RT_WORKFLOW_REPOSITORY at $RT_WORKFLOW_SHA, this workflow's own commit."
+
+      - name: Check out the release-train script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: workflow-tooling
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+          submodules: false
+
+      - name: Download the dists
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rt-dist
+          path: ${{ runner.temp }}/rt-dist
+
+      - name: Tag, create the prerelease and attach the dists
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RT_MODE: ${{ inputs.mode }}
+          RT_VERSION: ${{ needs.route.outputs.version }}
+          RT_SHA: ${{ needs.route.outputs.sha }}
+          RT_DIST_DIR: ${{ runner.temp }}/rt-dist
+          RT_MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+        run: python3 workflow-tooling/.github/scripts/release_train.py publish
+
   # The only job that sees the dispatch tokens (see open-pr). Its targets are the caller's committed dispatch_repos
   # input, never another job's output; the version only names the dispatch.
   dispatch:
     name: Dispatch the downstream release trains
-    needs: route
-    if: ${{ needs.route.outputs.route == 'publish' }}
+    # FORK-ONLY(rehearsal-mode): after the rehearsal's publish; live mode after the route alone.
+    needs: [route, publish]
+    if: >-
+      ${{ !cancelled() && needs.route.outputs.route == 'publish' &&
+      (needs.publish.result == 'success' || inputs.mode == 'live') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: {}
@@ -434,6 +561,8 @@ jobs:
           RT_DISPATCH_TOKEN_AWS_DEADLINE: ${{ secrets.dispatch_token_aws_deadline }}
           RT_DISPATCH_REPOS: ${{ inputs.dispatch_repos }}
           RT_RELEASE_VERSION: ${{ needs.route.outputs.version }}
+          # FORK-ONLY(fork-dispatch-orgs): the seant-aws forks are dispatched in rehearsal mode only.
+          RT_MODE: ${{ inputs.mode }}
         run: python3 workflow-tooling/.github/scripts/release_train.py dispatch-children
 
   fix:

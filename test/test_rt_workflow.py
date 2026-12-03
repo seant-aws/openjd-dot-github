@@ -28,7 +28,7 @@ class TestWorkflow(TestCase):
             "route": {"contents": "read", "pull-requests": "read"},
             "plan": {"contents": "read", "pull-requests": "read"},
             "write": rw, "open-pr": "{}", "release-bump": {"actions": "write", "pull-requests": "read"},
-            "dispatch": "{}", "fix": {**rw, "id-token": "write"}, "fix-poll": {**rw, "id-token": "write"}}
+            "build": {"contents": "read"}, "publish": {"contents": "write"}, "dispatch": "{}", "fix": {**rw, "id-token": "write"}, "fix-poll": {**rw, "id-token": "write"}}
         self.assertEqual(GH.jobs(), list(expected))
         for job, want in expected.items():
             with self.subTest(job=job):
