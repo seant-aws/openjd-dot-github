@@ -1878,17 +1878,18 @@ def run_release_bump() -> int:
     repo: str = os.environ["GITHUB_REPOSITORY"]
     api: Callable[..., Any] = github_api(os.environ["GITHUB_TOKEN"],
                                          os.environ.get("GITHUB_API_URL", "https://api.github.com"))
-    default_branch: str = str(api("GET", f"/repos/{repo}")["default_branch"])
-    ctx: Context = Context(repo=repo, default_branch=default_branch, token="", mode=os.environ.get("RT_MODE", ""),
-                           workdir=Path("."), api=api, download=download)
-    open_prs: Any = api("GET", f"/repos/{repo}/pulls?state=open&per_page=100")
-    # Only this repository's own bump/* branch: a fork's PR from a branch of that name holds nothing.
-    pending: list[str] = [str(p["head"]["ref"]) for p in open_prs if str(p["head"]["ref"]).startswith("bump/")
-                          and ((p["head"].get("repo") or {}).get("full_name")) == repo]
-    if pending:
-        _summary_line(f"Release: Bump's PR {pending[0]} is open; no second release.")
-        return 0
     try:
+        # An unreadable repository or PR list fails the job with the API's answer, and dispatches nothing.
+        default_branch: str = str(api("GET", f"/repos/{repo}")["default_branch"])
+        ctx: Context = Context(repo=repo, default_branch=default_branch, token="", mode=os.environ.get("RT_MODE", ""),
+                               workdir=Path("."), api=api, download=download)
+        open_prs: Any = api("GET", f"/repos/{repo}/pulls?state=open&per_page=100")
+        # Only this repository's own bump/* branch: a fork's PR from a branch of that name holds nothing.
+        pending: list[str] = [str(p["head"]["ref"]) for p in open_prs if str(p["head"]["ref"]).startswith("bump/")
+                              and ((p["head"].get("repo") or {}).get("full_name")) == repo]
+        if pending:
+            _summary_line(f"Release: Bump's PR {pending[0]} is open; no second release.")
+            return 0
         action: dict[str, Any] = validate({"kind": "dispatch_workflow", "id": "release-bump",
                                            "workflow": "release_bump.yml", "ref": default_branch, "inputs": {}}, ctx)
         do_dispatch_workflow(action, ctx)
