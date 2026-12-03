@@ -71,7 +71,7 @@ class TestModeAndBranch(TestCase):
         self.assertIn("only on the default branch mainline", got.notice)
 
     def test_only_live_mode_runs(self) -> None:
-        for mode in ("staging", "", "Live", " live", "dry-run"):
+        for mode in ("staging", "", "Live", " live", "dry-run", "Rehearsal"):
             with self.subTest(mode=mode):
                 got = route("schedule", {}, mode=mode, schedule="17 6 * * *")
                 self.assertEqual((got.kind, got.fix_poll), ("none", False))

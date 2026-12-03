@@ -170,12 +170,11 @@ class TestValidate(TestCase):
             rt.validate({**pr, "title": "a\nb"}, self.ctx)
 
     def test_the_train_never_tags_or_releases(self) -> None:
-        # The repository's own Release: Publish tags and releases; the train has no action for it.
+        # The repository's own Release: Publish tags and releases; on this fork-testing branch only a rehearsal tags.
         tag = {"kind": "create_tag_and_prerelease", "id": "a|b|publish|0123456789abcdef|0", "tag": "0.15.0",
                "sha": "a" * 40, "title": "0.15.0", "notes": "n"}
-        with self.assertRaisesRegex(rt.Refused, "unknown action kind 'create_tag_and_prerelease'"):
+        with self.assertRaisesRegex(rt.Refused, "create_tag_and_prerelease: only in rehearsal mode"):
             rt.validate(tag, self.ctx)
-        self.assertNotIn("create_tag_and_prerelease", rt.HANDLERS)
 
     def test_only_release_bump_is_dispatched_on_the_default_branch_in_live_mode(self) -> None:
         bump = {"kind": "dispatch_workflow", "id": "a|b|release_pr|0123456789abcdef|0", "workflow": "release_bump.yml",

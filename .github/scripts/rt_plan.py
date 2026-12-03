@@ -34,6 +34,7 @@ import rt_bump
 import rt_pins
 import rt_release
 import rt_weekly
+import rt_wheels
 from rt_bump import Parent
 
 __all__ = ["PlanResult", "plan_job", "run"]
@@ -41,6 +42,14 @@ __all__ = ["PlanResult", "plan_job", "run"]
 _USER_AGENT: str = "openjd-release-train (+https://github.com/OpenJobDescription)"
 _BOT_CONFIG: tuple[str, ...] = ("-c", f"user.name={rt.BOT_LOGIN}", "-c", f"user.email={rt.BOT_EMAIL}",
                                 "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false")
+# FORK-ONLY(rehearsal-mode): the rehearsal release PR's footer.
+_RELEASE_FOOTER: str = ("Release PR opened by the release train for a **fork rehearsal** of the {package} release flow "
+                        "(release-train rehearsal, not an official release). Changes since `{tag}`. Once merged, the "
+                        "train tags the merge commit on this fork and creates a prerelease GitHub Release with the "
+                        "sdist and wheel attached; nothing goes to PyPI. Squash-merge it keeping the title "
+                        "`chore(release): {version}`.")
+
+
 @dataclass(frozen=True)
 class PlanResult:
     status: str  # write | noop | waiting | problem | release-bump
@@ -153,9 +162,32 @@ def _plan_bump(*, mode: str, repo: str, repo_dir: Path, parents: list[Parent], a
     return PlanResult("write", "bump", f"bump {decision.action}: {bump.subject}", _write_plan(out_dir, plan))
 
 
-def _release() -> PlanResult:
-    """A weekly release: the repository's own Release: Bump computes the version and opens the release PR."""
-    return PlanResult("release-bump", "release", "release: the repository's own Release: Bump releases")
+# FORK-ONLY(rehearsal-mode): the rehearsal's own release PR; live mode hands the release to Release: Bump.
+def _plan_release(*, mode: str, repo: str, repo_dir: Path, api: Callable[..., Any], out_dir: Path,
+                  remote_head: Callable[[str], str], today: str) -> PlanResult:
+    if mode == "live":
+        return PlanResult("release-bump", "release", "release: the repository's own Release: Bump releases")
+    pending: list[str] = [str((p.get("head") or {}).get("ref", "")) for p in _open_prs(api, repo)
+                          if rt.RELEASE_BRANCH.fullmatch(str((p.get("head") or {}).get("ref", "")))]
+    if pending:
+        return PlanResult("noop", "release", f"release: the release PR {pending[0]} is open")
+    repo_name: str = repo.split("/", 1)[1]
+    found: rt_release.ReleasePlan | None = rt_release.plan_release(repo_dir, "HEAD", f"https://github.com/{repo}",
+                                                                   repo_name, today)
+    if found is None:
+        return PlanResult("noop", "release", "release: nothing releasable since the last tag")
+    branch: str = rt_release.release_branch(found.version)
+    base: str = _git(repo_dir, "rev-parse", "HEAD")
+    tip: str = _commit(repo_dir, branch, base, {rt_release.CHANGELOG: found.changelog}, found.title, "")
+    size, digest = _bundle(repo_dir, out_dir, branch, base, tip)
+    package: str = repo_name
+    body: str = found.notes.rstrip() + "\n\n---\n\n" + _RELEASE_FOOTER.format(package=package, tag=found.previous_tag,
+                                                                               version=found.version) + "\n"
+    plan: dict[str, Any] = {"kind": "release", "action": "create", "branch": branch, "base_sha": base, "tip": tip,
+                            "lease": remote_head(branch), "number": 0, "title": found.title, "body": body[:rt.MAX_BODY],
+                            "comment": "", "bundle_sha256": digest, "bundle_bytes": size}
+    return PlanResult("write", "release", f"release: {found.title} ({found.previous} -> {found.version})",
+                      _write_plan(out_dir, plan))
 
 
 def repo_state(repo_dir: Path, ref: str, open_bot_pr: bool) -> rt_weekly.RepoState:
@@ -202,7 +234,8 @@ def plan_job(*, route: str, mode: str, repo: str, repo_dir: Path, parents_text: 
     except ValueError as e:
         return PlanResult("problem", route, str(e))
     if route == "release":
-        return _release()
+        return _plan_release(mode=mode, repo=repo, repo_dir=repo_dir, api=api, out_dir=out_dir,
+                             remote_head=remote_head, today=today)
     if route != "bump":
         return PlanResult("problem", route, f"the plan job does not plan a {route!r} route")
     bumped: PlanResult = _plan_bump(mode=mode, repo=repo, repo_dir=repo_dir, parents=parents, api=api,
@@ -217,7 +250,8 @@ def plan_job(*, route: str, mode: str, repo: str, repo_dir: Path, parents_text: 
     release, why = rt_weekly.decide(own, ancestors, now)
     if not release:
         return PlanResult("noop", "bump", f"{bumped.message}; weekly release deferred: {why}")
-    return _release()
+    return _plan_release(mode=mode, repo=repo, repo_dir=repo_dir, api=api, out_dir=out_dir, remote_head=remote_head,
+                         today=today)
 
 
 # -- the job's real sources -------------------------------------------------------
@@ -241,7 +275,7 @@ def _newest_stable(versions: list[str]) -> str | None:
 
 
 class LiveSources:
-    """PyPI and crates.io, read without credentials."""
+    """PyPI and crates.io, read without credentials (and the forks' GitHub Releases, with the job's read token)."""
 
     def __init__(self, api: Callable[..., Any]) -> None:
         self.api = api
@@ -267,6 +301,15 @@ class LiveSources:
         if found is None:
             raise ValueError(f"crates.io has no release of {name}")
         return found
+
+    # FORK-ONLY(rehearsal-mode): the forks' rehearsal releases and their wheels' Requires-Dist.
+    def releases(self, repo: str) -> list[dict[str, Any]]:
+        found: Any = self.api("GET", f"/repos/{repo}/releases?per_page=30")
+        return [r for r in found if isinstance(r, dict)] if isinstance(found, list) else []
+
+    def asset_requires(self, asset: dict[str, Any]) -> list[str]:
+        _, data = rt_wheels.fetch_one(asset, rt_wheels.download)
+        return rt_wheels.wheel_requires(data)
 
 
 def _anonymous(repo_dir: Path | None, *args: str) -> str:

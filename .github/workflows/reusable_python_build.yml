@@ -24,6 +24,14 @@ on:
       os:
         required: true
         type: string
+      rehearsal_parents:
+        # FORK-ONLY(rehearsal-parents): this input.
+        # Fork testing only: the owner/repo names (space or comma separated) of parents whose release-train
+        # rehearsal versions this repository pins. Their newest rehearsal prerelease's sdist and wheel are put on
+        # pip's and uv's find-links; nothing of them is on PyPI. Empty (the default): no change.
+        required: false
+        type: string
+        default: ""
 
 jobs:
   Python:
@@ -111,6 +119,44 @@ jobs:
       run: |
         uv pip install --system --upgrade hatch 'virtualenv<21; python_version < "3.10"'
         python -c "import os, shutil; open(os.environ['GITHUB_ENV'], 'a').write(f'HATCH_ENV_TYPE_VIRTUAL_UV_PATH={shutil.which(\"uv\")}\n')"
+
+    # FORK-ONLY(rehearsal-parents): these three steps.
+    # Fork testing only (rehearsal_parents): the release train's rehearsal parents, from their fork prereleases. The
+    # script comes from this workflow's own repository and commit, and its checkout is removed before anything is
+    # built, so it never lands in the repository's sdist.
+    - name: Check the rehearsal wheel script's source
+      if: ${{ inputs.rehearsal_parents != '' }}
+      shell: bash
+      env:
+        RT_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+        RT_WORKFLOW_SHA: ${{ job.workflow_sha }}
+      run: |
+        if ! [[ "$RT_WORKFLOW_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] ||
+           ! [[ "$RT_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::The job context does not name this workflow's repository and commit; the rehearsal wheel script has no trusted source."
+          exit 1
+        fi
+
+    - name: Check out the rehearsal wheel script
+      if: ${{ inputs.rehearsal_parents != '' }}
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ${{ job.workflow_repository }}
+        ref: ${{ job.workflow_sha }}
+        path: rt-workflow-tooling
+        sparse-checkout: .github/scripts
+        persist-credentials: false
+        submodules: false
+
+    - name: Use the rehearsal parents' release assets
+      if: ${{ inputs.rehearsal_parents != '' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        RT_REHEARSAL_PARENTS: ${{ inputs.rehearsal_parents }}
+      run: |
+        python rt-workflow-tooling/.github/scripts/rt_wheels.py "$RUNNER_TEMP/rt-wheels" "$RT_REHEARSAL_PARENTS"
+        rm -rf rt-workflow-tooling
 
     - name: Run Linting
       run: hatch -v run lint

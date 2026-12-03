@@ -102,7 +102,7 @@ class TestOpenPrDoc(TestCase):
             "a foreign-looking repo": doc(repo="a/b/c"),
             "a non-bot head": doc(head="main"),
             "another bot branch": doc(head="bot/other"),
-            "a release branch": doc(head="bot/release-0.19.0"),
+            "a release branch that is not X.Y.Z": doc(head="bot/release-0.19"),
             "a short sha": doc(head_sha="abc"),
             "a boolean number": doc(number=True),
             "reopen without a number": doc(number=0),
@@ -307,7 +307,7 @@ class TestWrite(TestCase):
                 "bundle_sha256": hashlib.sha256(data).hexdigest(), "bundle_bytes": len(data)}
         for name, bad in {"bump on a release branch": {**good, "branch": "bot/release-1.2.3"},
                           "a release": {**good, "kind": "release"},
-                          "a release on its branch": {**good, "kind": "release", "branch": "bot/release-1.2.3"},
+                          "a release branch that is not X.Y.Z": {**good, "kind": "release", "branch": "bot/release-x"},
                           "an extra key": {**good, "labels": ["agent-modified"]},
                           "a bad lease": {**good, "lease": "main"}}.items():
             with self.subTest(name), self.assertRaises(rt.Refused):

@@ -27,8 +27,8 @@ def perms(job: str) -> dict[str, str] | str:
 
 class TestJobs(TestCase):
     def test_the_jobs_and_their_permissions(self) -> None:
-        self.assertEqual(GH.jobs(), ["route", "plan", "write", "open-pr", "release-bump", "dispatch", "fix",
-                                     "fix-poll"])
+        self.assertEqual(GH.jobs(), ["route", "plan", "write", "open-pr", "release-bump", "build", "publish",
+                                     "dispatch", "fix", "fix-poll"])
         self.assertEqual(_scalar(GH.top["permissions"]), "{}")
         expected: dict[str, dict[str, str] | str] = {
             "route": {"contents": "read", "pull-requests": "read"},
@@ -36,6 +36,8 @@ class TestJobs(TestCase):
             "write": {"contents": "write", "pull-requests": "write"},
             "open-pr": "{}",
             "release-bump": {"actions": "write", "pull-requests": "read"},
+            "build": {"contents": "read"},
+            "publish": {"contents": "write"},
             "dispatch": "{}",
             "fix": {"contents": "write", "pull-requests": "write", "id-token": "write"},
             "fix-poll": {"contents": "write", "pull-requests": "write", "id-token": "write"},
@@ -134,7 +136,9 @@ class TestTokenIsolation(TestCase):
             "RT_DISPATCH_TOKEN_OPENJOBDESCRIPTION": "${{ secrets.dispatch_token_openjd }}",
             "RT_DISPATCH_TOKEN_AWS_DEADLINE": "${{ secrets.dispatch_token_aws_deadline }}",
             "RT_DISPATCH_REPOS": "${{ inputs.dispatch_repos }}",
-            "RT_RELEASE_VERSION": "${{ needs.route.outputs.version }}"})
+            "RT_RELEASE_VERSION": "${{ needs.route.outputs.version }}",
+            # The mode only gates the fork targets: a live train never dispatches a fork.
+            "RT_MODE": "${{ inputs.mode }}"})
 
     def test_the_fix_jobs_push_with_the_jobs_github_token_and_hold_no_other_secret(self) -> None:
         for job, step in (("fix", "Ask the gateway's fix phase and do its handoffs"),
@@ -162,11 +166,15 @@ class TestRouting(TestCase):
         self.assertNotIn("route", conditions)
         self.assertEqual(conditions["fix"], "needs.route.outputs.route == 'fix'")
         self.assertEqual(conditions["fix-poll"], "needs.route.outputs.fix_poll == 'true'")
-        self.assertEqual(conditions["plan"], "needs.route.outputs.route == 'bump'")
+        self.assertEqual(conditions["plan"], "needs.route.outputs.route == 'bump' || "
+                                             "(needs.route.outputs.route == 'release' && inputs.mode == 'rehearsal')")
         self.assertEqual(conditions["write"], "needs.plan.outputs.status == 'write'")
-        # The children are dispatched after the repository's own Release: Publish, which the route reads.
-        self.assertEqual(conditions["dispatch"], "needs.route.outputs.route == 'publish'")
-        self.assertEqual(_scalar(GH.job("dispatch")["needs"]), "route")
+        self.assertEqual(conditions["build"], "inputs.mode == 'rehearsal' && needs.route.outputs.route == 'publish'")
+        # The children are dispatched after the repository's own Release: Publish, which the route reads, or after
+        # the rehearsal's publish.
+        self.assertEqual(conditions["dispatch"], "!cancelled() && needs.route.outputs.route == 'publish' && "
+                                                 "(needs.publish.result == 'success' || inputs.mode == 'live')")
+        self.assertEqual(_scalar(GH.job("dispatch")["needs"]), "[route, publish]")
 
     def test_the_callers_interface(self) -> None:
         call = _children(_children(GH.top["on"])["workflow_call"])
