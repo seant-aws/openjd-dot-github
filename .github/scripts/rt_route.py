@@ -7,7 +7,9 @@
 #                                   weekly release
 #   push to the default branch      the merge of this repository's bot/rt-bump PR: release; any other push: bump
 #                                   (replan against the new default branch)
-#   workflow_run "Release: Publish" a success of this repository's own release_publish.yml (on push or
+# FORK-ONLY(rehearsal-mode): and a rehearsal's `chore(release): X.Y.Z (#N)` that is the merge of this repository's own
+#                                   bot/release-X.Y.Z PR and whose tag X.Y.Z does not exist yet: publish
+#   workflow_run "Release: Publish" live mode, a success of this repository's own release_publish.yml (on push or
 #                                   workflow_dispatch) of its release branch: publish (the children's dispatch; the
 #                                   repository's own workflow published)
 #   workflow_run <ci_workflow>      a failed pull_request run of this repository's own open bot/rt-bump PR that only
@@ -35,6 +37,8 @@ PUBLISH_WORKFLOW: str = "Release: Publish"
 # maintainer's dispatch. A workflow's name is free text any workflow file can claim; its path and event are not.
 PUBLISH_WORKFLOW_PATH: str = ".github/workflows/release_publish.yml"
 PUBLISH_EVENTS = frozenset({"push", "workflow_dispatch"})
+# FORK-ONLY(rehearsal-mode): the subject of the rehearsal's merged release PR.
+RELEASE_SUBJECT = re.compile(r"chore\(release\): ([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}) \(#[0-9]+\)")
 KINDS = frozenset({"bump", "release", "publish", "fix", "none"})
 # The caller's node input (model, sessions, cli, worker-agent), shown in the summary only when it is this plain.
 NODE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
@@ -72,7 +76,7 @@ def _merged_heads(pulls: Any, repo: str) -> list[str]:
     return heads
 
 
-def _push(event: dict[str, Any], repo: str, api: Callable[..., Any]) -> Route:
+def _push(event: dict[str, Any], repo: str, mode: str, api: Callable[..., Any]) -> Route:
     sha: str = str(event.get("after", ""))
     if not rt.SHA.fullmatch(sha):
         return _none("the push names no commit")
@@ -80,6 +84,18 @@ def _push(event: dict[str, Any], repo: str, api: Callable[..., Any]) -> Route:
     merged: list[str] = _merged_heads(pulls, repo)
     if rt.BUMP_BRANCH in merged:
         return Route("release", sha=sha)
+    subject: str = str((event.get("head_commit") or {}).get("message", "")).split("\n", 1)[0].strip()
+    match = RELEASE_SUBJECT.fullmatch(subject)
+    # FORK-ONLY(rehearsal-mode): the rehearsal publishes itself. The subject alone is anyone's to write: only the
+    # merge of this repository's own bot/release-X.Y.Z PR for that version publishes.
+    if match is not None and mode == "rehearsal" and f"bot/release-{match.group(1)}" in merged:
+        version: str = match.group(1)
+        try:
+            api("GET", f"/repos/{repo}/git/ref/tags/{version}")
+        except rt.ApiError as e:
+            if e.status != 404:
+                raise
+            return Route("publish", version=version, sha=sha)
     return Route("bump")
 
 
@@ -139,11 +155,14 @@ def route(event_name: str, event: dict[str, Any], *, repo: str, default_branch: 
     if event_name == "workflow_dispatch":
         return Route("release" if _truthy(release_input) else "bump")
     if event_name == "push":
-        return _push(event, repo, api)
+        return _push(event, repo, mode, api)
     if event_name == "workflow_run":
         run: dict[str, Any] = event.get("workflow_run") or {}
         name: str = str(run.get("name", ""))
         if name == PUBLISH_WORKFLOW:
+            # FORK-ONLY(rehearsal-mode): a rehearsal publishes itself.
+            if mode != "live":
+                return _none(f"a rehearsal publishes itself; the {PUBLISH_WORKFLOW} run is not the train's")
             return _live_publish(run, repo, release_branch or default_branch, api)
         if ci_workflow and name == ci_workflow:
             if not has_role:

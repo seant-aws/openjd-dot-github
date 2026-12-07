@@ -9,6 +9,8 @@
 #                      Rust crate the bindings pin (openjd-rs, from crates.io)
 #   resolve_targets()  the newest release of every parent, not the one that dispatched this run (a dispatch is only a
 #                      wake-up): PyPI for packages, crates.io for crates
+# FORK-ONLY(rehearsal-mode): in rehearsal mode the newer of PyPI and the parent fork's newest rehearsal prerelease
+#                      that HAS its sdist and wheel attached (one without assets is an incomplete publish)
 #   plan_bump()        the pin edits (rt_pins.next_spec, only where the version is outside the pin) and the commit
 #                      message (POLICIES: feat! for the libraries, chore(deps) for the worker agent, the crate set for
 #                      the model bindings); `waiting` when blockers() finds a published parent capping another target
@@ -29,9 +31,11 @@ from typing import Any, Protocol
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
 
 import release_train as rt
 import rt_release
+import rt_wheels
 from rt_pins import CARGO, PYTHON, Pin, PinError, find_pin, next_spec
 
 __all__ = ["PIN", "ORDER", "CRATE", "Parent", "Target", "Sources", "parse_parents", "resolve_targets", "blockers",
@@ -103,13 +107,28 @@ class Sources(Protocol):
 
     def crate_latest(self, name: str) -> str: ...
 
+    # FORK-ONLY(rehearsal-mode): the forks' rehearsal releases and a wheel asset's Requires-Dist.
+    def releases(self, repo: str) -> list[dict[str, Any]]: ...
+
+    def asset_requires(self, asset: dict[str, Any]) -> list[str]: ...
+
 
 @dataclass(frozen=True)
 class Target:
     package: str
     version: str
     kind: str
-    source: str  # pypi | crates
+    source: str  # pypi | crates | rehearsal
+    # FORK-ONLY(rehearsal-mode): a rehearsal target's wheel asset (and the rehearsal source above).
+    asset: dict[str, Any] | None = field(default=None, compare=False)
+
+
+# FORK-ONLY(rehearsal-mode): a rehearsal against PyPI.
+def _newer(a: str, b: str) -> bool:
+    try:
+        return Version(a) > Version(b)
+    except InvalidVersion:
+        return False
 
 
 def resolve_targets(parents: list[Parent], mode: str, sources: Sources) -> tuple[dict[str, Target], list[str]]:
@@ -121,6 +140,12 @@ def resolve_targets(parents: list[Parent], mode: str, sources: Sources) -> tuple
             continue
         pypi: str | None = sources.pypi_latest(parent.package)
         best: Target | None = Target(parent.package, pypi, parent.kind, "pypi") if pypi else None
+        # FORK-ONLY(rehearsal-mode): a rehearsal parent's fork prerelease.
+        if mode == "rehearsal" and parent.repo:
+            release: dict[str, Any] | None = rt_wheels.newest_rehearsal(sources.releases(parent.repo))
+            if release is not None and (best is None or _newer(str(release["tag_name"]), best.version)):
+                wheel: dict[str, Any] = next(a for a in release["assets"] if str(a.get("name", "")).endswith(".whl"))
+                best = Target(parent.package, str(release["tag_name"]), parent.kind, "rehearsal", wheel)
         if best is None:
             problems.append(f"{parent.package} has no published release")
         else:
@@ -129,6 +154,9 @@ def resolve_targets(parents: list[Parent], mode: str, sources: Sources) -> tuple
 
 
 def _requires(target: Target, sources: Sources) -> list[str]:
+    # FORK-ONLY(rehearsal-mode): a rehearsal parent's Requires-Dist, from its wheel asset.
+    if target.source == "rehearsal" and target.asset is not None:
+        return sources.asset_requires(target.asset)
     if target.source == "pypi":
         return sources.pypi_requires(target.package, target.version)
     return []

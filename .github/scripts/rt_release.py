@@ -15,6 +15,14 @@
 #                      own (unsquash()).
 #   previous_release() the highest X.Y.Z (or vX.Y.Z) release tag reachable from the ref.
 #   commits_since()    the commits since that tag, as semantic-release reads them.
+# FORK-ONLY(rehearsal-mode): the rehearsal's own release PR (live mode releases through Release: Bump):
+#   render_section()   the section the workflow prepends to CHANGELOG.md. OPENJD mirrors the repos'
+#                      .semantic_release/CHANGELOG.md.j2 (Features, Bug Fixes, Performance Improvements,
+#                      a commit link per entry). DEADLINE stands in for the worker agent's model-written
+#                      notes (generate_release_notes.py, which needs Bedrock credentials a GitHub-only rehearsal
+#                      does not have) with a deterministic list; its dependency bumps get their own section.
+#   latest_section()   .github/scripts/get_latest_changelog.py: the newest section, the release notes.
+#   plan_release()     the release commit's version, CHANGELOG.md and notes, or None with nothing to release.
 from __future__ import annotations
 
 import os
@@ -33,7 +41,10 @@ except ImportError:  # Python 3.10, for local test runs; the workflow runs a new
 from packaging.version import InvalidVersion, Version
 
 __all__ = ["PsrConfig", "Commit", "Parsed", "parse", "parse_all", "unsquash", "bump_level", "next_version",
-           "previous_release", "commits_since"]
+           "previous_release", "commits_since",
+           # FORK-ONLY(rehearsal-mode): the rehearsal's release PR.
+           "OPENJD", "DEADLINE", "render_section", "prepend_changelog", "latest_section", "style_for",
+           "merged_release", "ReleasePlan", "plan_release", "release_branch", "CHANGELOG"]
 
 
 def git(repo: Path, *args: str, strip: bool = True) -> str:
@@ -226,3 +237,114 @@ def commits_since(repo: Path, tag: str, ref: str) -> list[Commit]:
         sha, parents, message = (record.split("\x1f", 2) + ["", ""])[:3]
         commits.append(Commit(sha.strip(), message, len(parents.split())))
     return commits
+
+
+# FORK-ONLY(rehearsal-mode): the rehearsal's release PR, from here to the end of the module.
+
+
+CHANGELOG: str = "CHANGELOG.md"
+# A release commit on the base: the train's own `chore(release): X.Y.Z`, or its squash merge with GitHub's ` (#N)`.
+_RELEASE_SUBJECT = re.compile(r"chore\(release\): ([0-9]+\.[0-9]+\.[0-9]+)(?: \(#[0-9]+\))?")
+OPENJD: str = "openjd"
+DEADLINE: str = "deadline"
+# FORK-ONLY(rehearsal-mode): the rehearsal release title.
+RELEASE_TITLE_SUFFIX: str = "(release-train rehearsal, not an official release)"
+_OPENJD_SECTIONS: tuple[tuple[str, str], ...] = (("feat", "Features"), ("fix", "Bug Fixes"),
+                                                 ("perf", "Performance Improvements"))
+_DEADLINE_SECTIONS: tuple[tuple[str, str], ...] = (("feat", "Features"), ("fix", "Bug Fixes"),
+                                                   ("perf", "Performance Improvements"), ("deps", "Dependencies"))
+
+
+def style_for(repo_name: str) -> str:
+    return DEADLINE if repo_name == "deadline-cloud-worker-agent" else OPENJD
+
+
+def _group(parsed: Parsed, style: str) -> str:
+    if style == DEADLINE and parsed.type in ("chore", "build") and parsed.scope == "deps":
+        return "deps"
+    return parsed.type
+
+
+def render_section(version: str, date: str, commits: list[Commit], config: PsrConfig, repo_url: str,
+                   style: str = OPENJD) -> str:
+    """The new CHANGELOG.md section for `version`, newest commit first within each group."""
+    parsed: list[Parsed] = [p for c in commits for p in parse_all(c, config)]
+    sections: tuple[tuple[str, str], ...] = _DEADLINE_SECTIONS if style == DEADLINE else _OPENJD_SECTIONS
+    blocks: list[str] = []
+    for kind, title in sections:
+        entries: list[Parsed] = [p for p in parsed if _group(p, style) == kind]
+        if not entries:
+            continue
+        lines: list[str] = [f"### {title}"]
+        for p in entries:
+            # The Dependencies section already says what a deps scope would.
+            scope: str = f"**{p.scope}**: " if p.scope and kind != "deps" else ""
+            short: str = p.commit.sha[:7]
+            ref: str = f"(`{short}`)" if style == DEADLINE else f"([`{short}`]({repo_url}/commit/{p.commit.sha}))"
+            lines.append(f"* {scope}{p.descr} {ref}")
+        blocks.append("\n".join(lines) + "\n")
+    if style == DEADLINE:
+        return f"## {version} ({date})\n\n" + "\n".join(blocks)
+    # The j2 template's whitespace: two blank lines after the header, one between groups, two after.
+    return f"## {version} ({date})\n\n\n" + "\n".join(blocks) + "\n\n"
+
+
+def prepend_changelog(old: str, section: str) -> str:
+    """`cat NEW_LOG.md CHANGELOG.bak.md > CHANGELOG.md`."""
+    return section + old
+
+
+def latest_section(text: str) -> str:
+    """get_latest_changelog.py: the text before the second `## ` header, less one character."""
+    # By position, not by text: a CHANGELOG whose second heading repeats the first (a duplicated section) must
+    # still give only the first section, not the whole file.
+    starts: list[int] = [m.start() for m in re.finditer(r"^##\s.*$", text, re.MULTILINE)]
+    return text[: starts[1] - 1] if len(starts) > 1 else text
+
+
+def merged_release(commits: list[Commit], previous: str) -> tuple[str, str] | None:
+    """(version, sha) of the newest release commit in `commits` (newest first) above `previous`, if any."""
+    for commit in commits:
+        lines: list[str] = commit.message.strip().splitlines()
+        match = _RELEASE_SUBJECT.fullmatch(lines[0].strip()) if lines else None
+        if match is None:
+            continue
+        try:
+            if Version(match.group(1)) > Version(previous):
+                return match.group(1), commit.sha
+        except InvalidVersion:
+            continue
+    return None
+
+
+def release_branch(version: str) -> str:
+    return f"bot/release-{version}"
+
+
+@dataclass(frozen=True)
+class ReleasePlan:
+    version: str
+    previous: str
+    previous_tag: str
+    title: str
+    changelog: str
+    notes: str
+
+
+def plan_release(repo: Path, ref: str, repo_url: str, repo_name: str, date: str) -> ReleasePlan | None:
+    """The release commit for what is merged at `ref`: the next version, the new CHANGELOG.md and its newest section;
+    None when nothing since the previous release tag is releasable."""
+    previous, previous_tag = previous_release(repo, ref)
+    commits: list[Commit] = commits_since(repo, previous_tag, ref)
+    config: PsrConfig = PsrConfig.from_pyproject(git(repo, "show", f"{ref}:pyproject.toml"))
+    version: str | None = next_version(previous, commits, config)
+    if version is None:
+        return None
+    section: str = render_section(version, date, commits, config, repo_url, style=style_for(repo_name))
+    try:
+        old: str = git(repo, "show", f"{ref}:{CHANGELOG}", strip=False)
+    except RuntimeError:
+        old = ""
+    changelog: str = prepend_changelog(old, section)
+    return ReleasePlan(version, previous, previous_tag, f"chore(release): {version}", changelog,
+                       latest_section(changelog))
