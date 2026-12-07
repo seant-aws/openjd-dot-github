@@ -27,6 +27,8 @@ from packaging.version import InvalidVersion, Version
 import release_train as rt
 import rt_bump
 import rt_pins
+import rt_release
+import rt_wheels
 from rt_bump import Parent
 
 __all__ = ["PlanResult", "plan_job", "run"]
@@ -34,6 +36,14 @@ __all__ = ["PlanResult", "plan_job", "run"]
 _USER_AGENT: str = "openjd-release-train (+https://github.com/OpenJobDescription)"
 _BOT_CONFIG: tuple[str, ...] = ("-c", f"user.name={rt.BOT_LOGIN}", "-c", f"user.email={rt.BOT_EMAIL}",
                                 "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false")
+# FORK-ONLY(rehearsal-mode): the rehearsal release PR's footer.
+_RELEASE_FOOTER: str = ("Release PR opened by the release train for a **fork rehearsal** of the {package} release flow "
+                        "(release-train rehearsal, not an official release). Changes since `{tag}`. Once merged, the "
+                        "train tags the merge commit on this fork and creates a prerelease GitHub Release with the "
+                        "sdist and wheel attached; nothing goes to PyPI. Squash-merge it keeping the title "
+                        "`chore(release): {version}`.")
+
+
 @dataclass(frozen=True)
 class PlanResult:
     status: str  # write | noop | waiting | problem
@@ -146,9 +156,38 @@ def _plan_bump(*, mode: str, repo: str, repo_dir: Path, parents: list[Parent], a
     return PlanResult("write", "bump", f"bump {decision.action}: {bump.subject}", _write_plan(out_dir, plan))
 
 
+# FORK-ONLY(rehearsal-mode): the rehearsal's own release PR; live mode releases through check-release and
+# Release: Bump.
+def _plan_release(*, mode: str, repo: str, repo_dir: Path, api: Callable[..., Any], out_dir: Path,
+                  remote_head: Callable[[str], str], today: str) -> PlanResult:
+    if mode != "rehearsal":
+        return PlanResult("problem", "release", "the plan job plans a release only in rehearsal mode")
+    pending: list[str] = [str((p.get("head") or {}).get("ref", "")) for p in _open_prs(api, repo)
+                          if rt.RELEASE_BRANCH.fullmatch(str((p.get("head") or {}).get("ref", "")))]
+    if pending:
+        return PlanResult("noop", "release", f"release: the release PR {pending[0]} is open")
+    repo_name: str = repo.split("/", 1)[1]
+    found: rt_release.ReleasePlan | None = rt_release.plan_release(repo_dir, "HEAD", f"https://github.com/{repo}",
+                                                                   repo_name, today)
+    if found is None:
+        return PlanResult("noop", "release", "release: nothing releasable since the last tag")
+    branch: str = rt_release.release_branch(found.version)
+    base: str = _git(repo_dir, "rev-parse", "HEAD")
+    tip: str = _commit(repo_dir, branch, base, {rt_release.CHANGELOG: found.changelog}, found.title, "")
+    size, digest = _bundle(repo_dir, out_dir, branch, base, tip)
+    package: str = repo_name
+    body: str = found.notes.rstrip() + "\n\n---\n\n" + _RELEASE_FOOTER.format(package=package, tag=found.previous_tag,
+                                                                               version=found.version) + "\n"
+    plan: dict[str, Any] = {"kind": "release", "action": "create", "branch": branch, "base_sha": base, "tip": tip,
+                            "lease": remote_head(branch), "number": 0, "title": found.title, "body": body[:rt.MAX_BODY],
+                            "comment": "", "bundle_sha256": digest, "bundle_bytes": size}
+    return PlanResult("write", "release", f"release: {found.title} ({found.previous} -> {found.version})",
+                      _write_plan(out_dir, plan))
+
+
 def plan_job(*, route: str, mode: str, repo: str, repo_dir: Path, parents_text: str, api: Callable[..., Any],
              sources: rt_bump.Sources, out_dir: Path, remote_head: Callable[[str], str],
-             fetch_branch: Callable[[str], str | None], today: str,
+             fetch_branch: Callable[[str], str | None], today: str, check: bool = False,
              read_at: Callable[[str, str], str | None] | None = None,
              pr_commits: Callable[[int], list[dict[str, Any]]] | None = None) -> PlanResult:
     def default_read_at(sha: str, rel: str) -> str | None:
@@ -165,11 +204,21 @@ def plan_job(*, route: str, mode: str, repo: str, repo_dir: Path, parents_text: 
         parents: list[Parent] = rt_bump.parse_parents(parents_text)
     except ValueError as e:
         return PlanResult("problem", route, str(e))
+    # FORK-ONLY(rehearsal-mode): a rehearsal plans its own release PR, on a release route or when the release check
+    # (a schedule or check dispatch) finds the bump has nothing to do.
+    if route == "release" and mode == "rehearsal":
+        return _plan_release(mode=mode, repo=repo, repo_dir=repo_dir, api=api, out_dir=out_dir,
+                             remote_head=remote_head, today=today)
     if route != "bump":
         return PlanResult("problem", route, f"the plan job does not plan a {route!r} route")
-    return _plan_bump(mode=mode, repo=repo, repo_dir=repo_dir, parents=parents, api=api, sources=sources,
-                      out_dir=out_dir, remote_head=remote_head, fetch_branch=fetch_branch,
-                      read_at=read_at or default_read_at, pr_commits=pr_commits or default_pr_commits)
+    bumped: PlanResult = _plan_bump(mode=mode, repo=repo, repo_dir=repo_dir, parents=parents, api=api,
+                                    sources=sources, out_dir=out_dir, remote_head=remote_head,
+                                    fetch_branch=fetch_branch, read_at=read_at or default_read_at,
+                                    pr_commits=pr_commits or default_pr_commits)
+    if bumped.status == "noop" and check and mode == "rehearsal":
+        return _plan_release(mode=mode, repo=repo, repo_dir=repo_dir, api=api, out_dir=out_dir,
+                             remote_head=remote_head, today=today)
+    return bumped
 
 
 # -- the job's real sources -------------------------------------------------------
@@ -193,7 +242,7 @@ def _newest_stable(versions: list[str]) -> str | None:
 
 
 class LiveSources:
-    """PyPI and crates.io, read without credentials."""
+    """PyPI and crates.io, read without credentials (and the forks' GitHub Releases, with the job's read token)."""
 
     def __init__(self, api: Callable[..., Any]) -> None:
         self.api = api
@@ -219,6 +268,15 @@ class LiveSources:
         if found is None:
             raise ValueError(f"crates.io has no release of {name}")
         return found
+
+    # FORK-ONLY(rehearsal-mode): the forks' rehearsal releases and their wheels' Requires-Dist.
+    def releases(self, repo: str) -> list[dict[str, Any]]:
+        found: Any = self.api("GET", f"/repos/{repo}/releases?per_page=30")
+        return [r for r in found if isinstance(r, dict)] if isinstance(found, list) else []
+
+    def asset_requires(self, asset: dict[str, Any]) -> list[str]:
+        _, data = rt_wheels.fetch_one(asset, rt_wheels.download)
+        return rt_wheels.wheel_requires(data)
 
 
 def _anonymous(repo_dir: Path | None, *args: str) -> str:
@@ -256,7 +314,9 @@ def run() -> int:
         result: PlanResult = plan_job(
             route=os.environ.get("RT_ROUTE", ""), mode=os.environ.get("RT_MODE", ""), repo=repo, repo_dir=repo_dir,
             parents_text=os.environ.get("RT_PARENTS", ""), api=api, sources=LiveSources(api), out_dir=out_dir,
-            remote_head=remote_head, fetch_branch=fetch_branch, today=time.strftime("%Y-%m-%d", time.gmtime()))
+            remote_head=remote_head, fetch_branch=fetch_branch, today=time.strftime("%Y-%m-%d", time.gmtime()),
+            # FORK-ONLY(rehearsal-mode): the route's release check, which a rehearsal answers with its own release PR.
+            check=os.environ.get("RT_CHECK", "") == "true")
     except (rt.ApiError, rt.Refused, RuntimeError, OSError, ValueError, KeyError) as e:
         print(f"::error::plan: {type(e).__name__}: {e}"[:1000])
         return 1

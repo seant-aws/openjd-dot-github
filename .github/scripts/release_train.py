@@ -14,6 +14,8 @@
 #   release-bump        the repository's own Release: Bump (GITHUB_TOKEN)
 #   dispatch-children   the only code that sees the dispatch tokens: release_train.yml of each dispatch_repos
 #                       repository after a release
+# FORK-ONLY(rehearsal-mode): the rehearsal's own release, for fork testing (never upstream):
+#   build, publish      the sdist and wheel(s) of the merged bot/release-X.Y.Z commit; its tag, prerelease and assets
 #
 # Nothing here checks out or executes repository code: a bundle is fetched into a bare repository and only
 # inspected with git plumbing. A token reaches git only through the environment of the one fetch or push that
@@ -37,15 +39,20 @@ from pathlib import Path
 from typing import Any, Callable
 
 # The actions the train validates before it performs them (validate()).
-KINDS = frozenset({"comment", "dispatch_workflow"})
+KINDS = frozenset({"comment", "dispatch_workflow",
+                   # FORK-ONLY(rehearsal-mode): the rehearsal's own tag and prerelease (its publish job).
+                   "create_tag_and_prerelease"})
 # The modes a caller's RELEASE_TRAIN_MODE may name; any other value fails the run before anything is asked.
-MODES = frozenset({"live"})
+# FORK-ONLY(rehearsal-mode): rehearsal exists only on this fork-testing branch, never upstream.
+MODES = frozenset({"live", "rehearsal"})
 # A bot branch: path components of safe characters, none starting with "." or ending in ".lock".
 BOT_BRANCH = re.compile(r"bot/(?!\.)[A-Za-z0-9._+-]+(?<!\.lock)(/(?!\.)[A-Za-z0-9._+-]+(?<!\.lock))*")
 RELEASE_TAG = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 SHA = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 ACTION_ID = re.compile(r"[A-Za-z0-9|_-]{1,200}")
+# FORK-ONLY(rehearsal-mode): the title of a rehearsal prerelease.
+REHEARSAL_SUFFIX = "(release-train rehearsal, not an official release)"
 DISPATCHABLE = frozenset({"release_bump.yml"})
 # Release: Bump's one input (the repositories' release_bump.yml).
 BUMP_INPUTS: dict[str, frozenset[str]] = {"force_version_bump": frozenset({"", "patch", "minor", "major"})}
@@ -56,6 +63,13 @@ FANOUT_WORKFLOW = "release_train.yml"
 DISPATCH_TOKEN_ENV: dict[str, str] = {"openjobdescription": "RT_DISPATCH_TOKEN_OPENJOBDESCRIPTION",
                                       "aws-deadline": "RT_DISPATCH_TOKEN_AWS_DEADLINE"}
 DISPATCH_ORG_NAMES: dict[str, str] = {"openjobdescription": "OpenJobDescription", "aws-deadline": "aws-deadline"}
+# FORK-ONLY(fork-dispatch-orgs): fork testing only (this rehearsal branch, never upstream, and only in rehearsal mode):
+# the seant-aws forks, each mapped to the organization whose token dispatches it, the same token its upstream
+# repository gets. No other seant-aws repository is allowed.
+FORK_DISPATCH_ORGS: dict[str, str] = {"seant-aws/openjd-model-for-python": "openjobdescription",
+                                      "seant-aws/openjd-sessions-for-python": "openjobdescription",
+                                      "seant-aws/openjd-cli": "openjobdescription",
+                                      "seant-aws/deadline-cloud-worker-agent": "aws-deadline"}
 REPO_NAME = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
 PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,99}", re.ASCII)
 STRICT_VERSION = re.compile(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}", re.ASCII)
@@ -117,6 +131,14 @@ def _str(action: dict[str, Any], key: str, limit: int = 1000) -> str:
     return value
 
 
+# FORK-ONLY(rehearsal-mode): the rehearsal's tag commit.
+def _sha(action: dict[str, Any], key: str) -> str:
+    value: str = _str(action, key, 40)
+    if not SHA.fullmatch(value):
+        raise Refused(f"{action.get('kind')}: {key} must be a 40-hex commit id")
+    return value
+
+
 def _number(action: dict[str, Any]) -> int:
     value: Any = action.get("number")
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
@@ -133,7 +155,20 @@ def validate(action: Any, ctx: Context) -> dict[str, Any]:
         raise Refused(f"unknown action kind {kind!r}")
     if not isinstance(action.get("id"), str) or not ACTION_ID.fullmatch(action["id"]):
         raise Refused(f"{kind}: bad action id")
-    if kind == "comment":
+    if kind == "create_tag_and_prerelease":
+        # FORK-ONLY(rehearsal-mode): the rehearsal's own tag and prerelease.
+        if ctx.mode != "rehearsal":
+            raise Refused("create_tag_and_prerelease: only in rehearsal mode (in live mode the repository's own "
+                          "release workflow tags and releases)")
+        tag: str = _str(action, "tag", 40)
+        if not RELEASE_TAG.fullmatch(tag):
+            raise Refused(f"create_tag_and_prerelease: refusing tag {tag!r}: only X.Y.Z")
+        _sha(action, "sha")
+        title: str = _str(action, "title", MAX_TITLE)
+        if ctx.mode == "rehearsal" and not title.endswith(REHEARSAL_SUFFIX):
+            raise Refused(f"create_tag_and_prerelease: a rehearsal release must be titled '... {REHEARSAL_SUFFIX}'")
+        _str(action, "notes", 125000)
+    elif kind == "comment":
         _number(action)
         _str(action, "body", MAX_BODY)
     elif kind == "dispatch_workflow":
@@ -229,6 +264,42 @@ def _own_bot_pr(pr: dict[str, Any], ctx: Context) -> None:
         raise Refused(f"PR #{pr.get('number')} is not a bot/* PR of {ctx.repo}")
 
 
+# FORK-ONLY(rehearsal-mode): the rehearsal's own tag and prerelease.
+def do_create_tag_and_prerelease(action: dict[str, Any], ctx: Context) -> dict[str, Any]:
+    tag: str = action["tag"]
+    sha: str = action["sha"]
+    default_tip: str = ensure_clone(ctx)
+    if not _ancestor(ctx, sha, default_tip):
+        raise Refused(f"create_tag_and_prerelease: {sha[:12]} is not reachable from {ctx.default_branch}")
+    try:
+        ref: dict[str, Any] | None = ctx.api("GET", f"/repos/{ctx.repo}/git/ref/tags/{tag}")
+    except ApiError as e:
+        if e.status != 404:
+            raise
+        ref = None
+    if ref is not None:
+        target: dict[str, Any] = ref["object"]
+        named: str = str(target["sha"])
+        if target.get("type") == "tag":
+            named = str(ctx.api("GET", f"/repos/{ctx.repo}/git/tags/{named}")["object"]["sha"])
+        if named != sha:
+            raise Refused(f"create_tag_and_prerelease: tag {tag} already names {named[:12]}, not {sha[:12]}")
+    else:
+        obj: dict[str, Any] = ctx.api("POST", f"/repos/{ctx.repo}/git/tags", {
+            "tag": tag, "message": action["title"], "object": sha, "type": "commit"})
+        ctx.api("POST", f"/repos/{ctx.repo}/git/refs", {"ref": f"refs/tags/{tag}", "sha": obj["sha"]})
+    try:
+        release: dict[str, Any] = ctx.api("GET", f"/repos/{ctx.repo}/releases/tags/{tag}")
+        if not release.get("prerelease") or release.get("name") != action["title"]:
+            raise Refused(f"create_tag_and_prerelease: release {tag} exists but is not this prerelease")
+    except ApiError as e:
+        if e.status != 404:
+            raise
+        release = ctx.api("POST", f"/repos/{ctx.repo}/releases", {
+            "tag_name": tag, "name": action["title"], "body": action["notes"], "prerelease": True, "draft": False})
+    return {"tag": tag, "sha": sha, "release_url": str(release["html_url"])}
+
+
 def do_comment(action: dict[str, Any], ctx: Context) -> dict[str, Any]:
     pr: dict[str, Any] = ctx.api("GET", f"/repos/{ctx.repo}/pulls/{action['number']}")
     _own_bot_pr(pr, ctx)
@@ -286,10 +357,15 @@ def _compact(value: Any) -> str:
 # -- the dispatch job ------------------------------------------------------------
 
 
-def dispatch_org(repo: str) -> str:
-    """The organization (lower case) whose token dispatches `repo`: its owner. Not a key of DISPATCH_TOKEN_ENV when
-    the repo is refused."""
-    return repo.split("/", 1)[0].lower()
+# -- the dispatch step ------------------------------------------------------------
+
+
+def dispatch_org(repo: str, mode: str = "") -> str:
+    """The organization (lower case) whose token dispatches `repo`: its owner, or in rehearsal mode for a seant-aws
+    fork its upstream's organization (FORK_DISPATCH_ORGS). Not a key of DISPATCH_TOKEN_ENV when the repo is refused."""
+    owner: str = repo.split("/", 1)[0].lower()
+    # FORK-ONLY(fork-dispatch-orgs): the forks get their upstream's token in rehearsal mode only.
+    return FORK_DISPATCH_ORGS.get(repo.lower(), owner) if mode == "rehearsal" else owner
 
 
 def parse_repos(text: str) -> frozenset[str]:
@@ -298,13 +374,13 @@ def parse_repos(text: str) -> frozenset[str]:
 
 
 def _dispatch_one(repo: str, tokens: dict[str, str], api_for: Callable[[str], Callable[..., Any]],
-                  sleep: Callable[[float], None]) -> dict[str, Any]:
+                  sleep: Callable[[float], None], mode: str = "") -> dict[str, Any]:
     """release_train.yml of `repo` on its default branch, with its organization's token only."""
     out: dict[str, Any] = {"repo": repo, "ok": False, "status": 0, "outcome": "refused", "error": ""}
     if not REPO_NAME.fullmatch(repo) or ".." in repo:
         out["error"] = f"a dispatch may start only {FANOUT_WORKFLOW} of an owner/repo"
         return out
-    org: str = dispatch_org(repo)
+    org: str = dispatch_org(repo, mode)
     if org not in DISPATCH_TOKEN_ENV:
         out["error"] = f"{repo} is owned by neither OpenJobDescription nor aws-deadline"
         return out
@@ -345,12 +421,16 @@ class DispatchInputError(ValueError):
 # -- the train's jobs -------------------------------------------------------------
 
 BUMP_BRANCH = "bot/rt-bump"
+# FORK-ONLY(rehearsal-mode): the rehearsal's own release PR (live mode releases through Release: Bump).
+RELEASE_BRANCH = re.compile(r"bot/release-([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})")
 BOT_LOGIN = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 AGENT_TRAILER = re.compile(r"^Agent-Session:", re.MULTILINE)
 # What a bot branch of each kind may change (on top of guarded_changes' refusals).
 WRITE_PATHS: dict[str, frozenset[str]] = {
-    "bump": frozenset({"pyproject.toml", "rust-bindings/Cargo.toml", "Cargo.lock"})}
+    "bump": frozenset({"pyproject.toml", "rust-bindings/Cargo.toml", "Cargo.lock"}),
+    # FORK-ONLY(rehearsal-mode): the rehearsal's release PR.
+    "release": frozenset({"CHANGELOG.md"})}
 OPEN_PR_KEYS: tuple[str, ...] = ("action", "repo", "head", "head_sha", "base", "number", "title", "body")
 PLAN_KEYS: tuple[str, ...] = ("kind", "action", "branch", "base_sha", "tip", "lease", "number", "title", "body",
                               "comment", "bundle_sha256", "bundle_bytes")
@@ -385,7 +465,8 @@ def agent_refusal(pr: dict[str, Any], commits: list[dict[str, Any]]) -> str:
 
 
 def _head_ok(head: str) -> bool:
-    return head == BUMP_BRANCH
+    # FORK-ONLY(rehearsal-mode): the rehearsal's release PR too.
+    return head == BUMP_BRANCH or RELEASE_BRANCH.fullmatch(head) is not None
 
 
 def parse_open_pr_doc(text: str) -> dict[str, Any]:
@@ -401,7 +482,7 @@ def parse_open_pr_doc(text: str) -> dict[str, Any]:
     if not isinstance(doc["repo"], str) or not REPO_NAME.fullmatch(doc["repo"]) or ".." in doc["repo"]:
         raise OpenPrInputError("repo must be owner/name")
     if not isinstance(doc["head"], str) or not _head_ok(doc["head"]):
-        raise OpenPrInputError(f"head must be {BUMP_BRANCH}")
+        raise OpenPrInputError(f"head must be {BUMP_BRANCH} or bot/release-X.Y.Z")
     if not isinstance(doc["head_sha"], str) or not SHA.fullmatch(doc["head_sha"]):
         raise OpenPrInputError("head_sha must be a 40-hex commit id")
     if not isinstance(doc["base"], str) or not BRANCH_NAME.fullmatch(doc["base"]):
@@ -525,10 +606,12 @@ def parse_plan(text: str) -> dict[str, Any]:
     kind: Any = plan["kind"]
     action: Any = plan["action"]
     if kind not in WRITE_PATHS or action not in ("create", "update", "comment"):
-        raise Refused("write: kind must be bump, action create, update or comment")
+        raise Refused("write: kind must be bump or release, action create, update or comment")
     branch: Any = plan["branch"]
-    if branch != BUMP_BRANCH:
-        raise Refused(f"write: a {kind} is written only to {BUMP_BRANCH}")
+    # FORK-ONLY(rehearsal-mode): a release kind on its bot/release-X.Y.Z branch.
+    if (kind == "bump" and branch != BUMP_BRANCH) or \
+            (kind == "release" and not (isinstance(branch, str) and RELEASE_BRANCH.fullmatch(branch))):
+        raise Refused(f"write: a {kind} is written only to {BUMP_BRANCH if kind == 'bump' else 'bot/release-X.Y.Z'}")
     for key in ("base_sha", "tip"):
         if not isinstance(plan[key], str) or not SHA.fullmatch(plan[key]):
             raise Refused(f"write: {key} must be a 40-hex commit id")
@@ -698,14 +781,200 @@ def run_write() -> int:
     return 0
 
 
+# -- the rehearsal's build and publish jobs ---------------------------------------
+# FORK-ONLY(rehearsal-mode): this section, for fork testing only (never upstream).
+
+
+MANIFEST_KEYS: tuple[str, ...] = ("package", "version", "sha", "notes", "files")
+DIST_NAME = re.compile(r"(?!\.)[A-Za-z0-9._+-]{1,200}")
+MAX_DIST_BYTES = 500 * 1024 * 1024
+MAX_DISTS = 10
+
+
+def parse_manifest(text: str) -> dict[str, Any]:
+    """The build job's manifest.json, checked field by field (Refused otherwise)."""
+    try:
+        doc: Any = json.loads(text)
+    except ValueError:
+        raise Refused("publish: the manifest is not JSON") from None
+    if not isinstance(doc, dict) or set(doc) != set(MANIFEST_KEYS):
+        raise Refused(f"publish: the manifest must have exactly {', '.join(MANIFEST_KEYS)}")
+    if not isinstance(doc["package"], str) or not PACKAGE_NAME.fullmatch(doc["package"]):
+        raise Refused("publish: package must be a package name")
+    if not isinstance(doc["version"], str) or not STRICT_VERSION.fullmatch(doc["version"]):
+        raise Refused("publish: version must be X.Y.Z")
+    if not isinstance(doc["sha"], str) or not SHA.fullmatch(doc["sha"]):
+        raise Refused("publish: sha must be a 40-hex commit id")
+    if not isinstance(doc["notes"], str) or len(doc["notes"]) > 125000:
+        raise Refused("publish: notes must be a string of at most 125000 characters")
+    files: Any = doc["files"]
+    if not isinstance(files, list) or not 0 < len(files) <= MAX_DISTS:
+        raise Refused(f"publish: files must list 1 to {MAX_DISTS} dists")
+    for f in files:
+        if not isinstance(f, dict) or set(f) != {"name", "sha256", "size"} or not isinstance(f["name"], str) \
+                or not DIST_NAME.fullmatch(f["name"]) or not isinstance(f["sha256"], str) \
+                or not SHA256.fullmatch(f["sha256"]) or not _int(f["size"]) or not 0 < f["size"] <= MAX_DIST_BYTES:
+            raise Refused("publish: each file is {name, sha256, size} with a plain file name")
+    return doc
+
+
+def _dist_prefix(package: str, version: str) -> str:
+    return f"{re.sub(r'[-_.]+', '_', package).lower()}-{version}"
+
+
+def publish(manifest: dict[str, Any], dist_dir: Path, ctx: Context,
+            upload: Callable[[int, str, bytes], None]) -> dict[str, Any]:
+    """Rehearsal: tag the merged release commit, create its prerelease and attach the dists (sdist and wheels) as
+    assets, which downstream CI and bumps install from. Every dist is checked before anything is written."""
+    version: str = manifest["version"]
+    prefix: str = _dist_prefix(manifest["package"], version)
+    blobs: dict[str, bytes] = {}
+    for f in manifest["files"]:
+        name: str = f["name"]
+        if not (name.startswith(f"{prefix}-") and name.endswith(".whl")) and name != f"{prefix}.tar.gz":
+            raise Refused(f"publish: {name} is not a dist of {manifest['package']} {version}")
+    for f in manifest["files"]:
+        data: bytes = (dist_dir / f["name"]).read_bytes()
+        if len(data) != f["size"] or hashlib.sha256(data).hexdigest() != f["sha256"]:
+            raise Refused(f"publish: {f['name']} changed since the build")
+        blobs[f["name"]] = data
+    if not any(n.endswith(".whl") for n in blobs) or not any(n.endswith(".tar.gz") for n in blobs):
+        raise Refused("publish: a release needs an sdist and a wheel")
+    action: dict[str, Any] = validate({"kind": "create_tag_and_prerelease", "id": "publish", "tag": version,
+                                       "sha": manifest["sha"], "title": f"{version} {REHEARSAL_SUFFIX}",
+                                       "notes": manifest["notes"]}, ctx)
+    made: dict[str, Any] = do_create_tag_and_prerelease(action, ctx)
+    release: dict[str, Any] = ctx.api("GET", f"/repos/{ctx.repo}/releases/tags/{version}")
+    existing: dict[str, dict[str, Any]] = {str(a.get("name")): a for a in release.get("assets") or []}
+    uploaded: list[str] = []
+    for name, data in sorted(blobs.items()):
+        there: dict[str, Any] | None = existing.get(name)
+        if there is not None:
+            digest: str = str(there.get("digest") or "")
+            if digest != f"sha256:{hashlib.sha256(data).hexdigest()}":
+                raise Refused(f"publish: the release already has an asset {name} that differs from this build")
+            continue
+        upload(int(release["id"]), name, data)
+        uploaded.append(name)
+    return {**made, "uploaded": uploaded}
+
+
+def upload_asset(token: str, repo: str, base: str = "https://uploads.github.com") -> Callable[[int, str, bytes], None]:
+    def call(release_id: int, name: str, data: bytes) -> None:
+        url: str = f"{base}/repos/{repo}/releases/{release_id}/assets?{urllib.parse.urlencode({'name': name})}"
+        req = urllib.request.Request(url, method="POST", data=data, headers={
+            "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+            "Content-Type": "application/octet-stream", "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "release-train-workflow"})
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:  # noqa: S310 - the GitHub uploads API
+                resp.read()
+        except urllib.error.HTTPError as e:
+            raise ApiError(e.code, f"POST release asset {name}: {e.read().decode(errors='replace')[:300]}") from None
+
+    return call
+
+
+def run_publish() -> int:
+    dist_dir: Path = Path(os.environ["RT_DIST_DIR"])
+    manifest_path: Path = dist_dir / "manifest.json"
+    want: str = os.environ.get("RT_MANIFEST_SHA256", "")
+    # FORK-ONLY(rehearsal-mode): the rehearsal publish (live mode publishes through the repository's own workflow).
+    if os.environ.get("RT_MODE") != "rehearsal":
+        print("::error::publish runs only in rehearsal mode (the repository's own Release: Publish publishes live)")
+        return 1
+    if not SHA256.fullmatch(want) or not manifest_path.is_file() or _sha256_file(manifest_path) != want:
+        print("::error::The build manifest is missing or is not the build job's (sha256); nothing was published.")
+        return 1
+    repo: str = os.environ["GITHUB_REPOSITORY"]
+    token: str = os.environ["GITHUB_TOKEN"]
+    api: Callable[..., Any] = github_api(token, os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+    try:
+        manifest: dict[str, Any] = parse_manifest(manifest_path.read_text(encoding="utf-8"))
+        if manifest["version"] != os.environ.get("RT_VERSION") or manifest["sha"] != os.environ.get("RT_SHA"):
+            raise Refused("publish: the manifest is not for the routed release")
+        default_branch: str = str(api("GET", f"/repos/{repo}")["default_branch"])
+        with tempfile.TemporaryDirectory(prefix="release-train-", dir=os.environ.get("RUNNER_TEMP")) as tmp:
+            ctx: Context = Context(repo=repo, default_branch=default_branch, token=token, mode="rehearsal",
+                                   workdir=Path(tmp), api=api)
+            out: dict[str, Any] = publish(manifest, dist_dir, ctx, upload_asset(token, repo))
+    except (Refused, ApiError, OSError, subprocess.SubprocessError, KeyError, ValueError) as e:
+        print(f"::error::{type(e).__name__}: {e}"[:1000])
+        return 1
+    _summary_line(f"Published {manifest['package']} {manifest['version']}: {out['release_url']} "
+                  f"(uploaded: {', '.join(out['uploaded']) or 'none, all present'}).")
+    return 0
+
+
+def _pyproject_name(repo_dir: Path) -> str:
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10 (local runs)
+        import tomli as tomllib  # type: ignore[no-redef, unused-ignore]
+    doc: dict[str, Any] = tomllib.loads((repo_dir / "pyproject.toml").read_text(encoding="utf-8"))
+    return str(doc["project"]["name"])
+
+
+def _latest_section(text: str) -> str:
+    """get_latest_changelog.py: the text before the second `## ` header, less one character."""
+    starts: list[int] = [m.start() for m in re.finditer(r"^##\s.*$", text, re.MULTILINE)]
+    return text[: starts[1] - 1] if len(starts) > 1 else text
+
+
+def run_build() -> int:
+    """The build job: `uv build` of the merged release commit at the routed version. It holds no write permission; the
+    publish job checks the manifest's sha256 (this job's output) and every dist again."""
+    version: str = os.environ.get("RT_VERSION", "")
+    sha: str = os.environ.get("RT_SHA", "")
+    repo_dir: Path = Path(os.environ["RT_REPO_DIR"])
+    out_dir: Path = Path(os.environ["RT_DIST_DIR"])
+    if not STRICT_VERSION.fullmatch(version) or not SHA.fullmatch(sha):
+        print("::error::build: the route names no X.Y.Z version and commit")
+        return 1
+    head: str = git(repo_dir / ".git", "rev-parse", "HEAD").stdout.strip()
+    if head != sha:
+        print(f"::error::build: the checkout is {head[:12]}, not the release commit {sha[:12]}")
+        return 1
+    package: str = _pyproject_name(repo_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    env: dict[str, str] = {**os.environ, "SETUPTOOLS_SCM_PRETEND_VERSION": version}
+    proc = subprocess.run(["uv", "build", "--sdist", "--wheel", "--out-dir", str(out_dir)], cwd=repo_dir, env=env,
+                          check=False, timeout=3600)
+    if proc.returncode != 0:
+        print(f"::error::build: uv build failed ({proc.returncode})")
+        return 1
+    prefix: str = _dist_prefix(package, version)
+    files: list[dict[str, Any]] = [{"name": p.name, "sha256": _sha256_file(p), "size": p.stat().st_size}
+                                   for p in sorted(out_dir.iterdir())
+                                   if (p.name.startswith(f"{prefix}-") and p.suffix == ".whl")
+                                   or p.name == f"{prefix}.tar.gz"]
+    try:
+        changelog: str = (repo_dir / "CHANGELOG.md").read_text(encoding="utf-8")
+    except OSError:
+        changelog = ""
+    manifest: dict[str, Any] = {"package": package.lower(), "version": version, "sha": sha, "notes": _latest_section(changelog)[:125000],
+                                  "files": files}
+    try:
+        parse_manifest(json.dumps(manifest))
+    except Refused as e:
+        print(f"::error::{e}")
+        return 1
+    path: Path = out_dir / "manifest.json"
+    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    write_output("manifest_sha256", _sha256_file(path))
+    _summary_line(f"Built {', '.join(f['name'] for f in files)} for {package} {version}.")
+    return 0
+
+
 def dispatch_children(repos: frozenset[str], package: str, version: str, tokens: dict[str, str],
                       api_for: Callable[[str], Callable[..., Any]],
-                      sleep: Callable[[float], None] = time.sleep) -> list[dict[str, Any]]:
+                      sleep: Callable[[float], None] = time.sleep,
+                      mode: str = "") -> list[dict[str, Any]]:
     """After a release: release_train.yml of each of the caller's dispatch_repos on its default branch, each with its
     organization's token. The targets are the caller's committed input only, never another job's output."""
     if not STRICT_VERSION.fullmatch(version) or not PACKAGE_NAME.fullmatch(package):
         raise DispatchInputError("the release names no package and X.Y.Z version")
-    return [_dispatch_one(repo, tokens, api_for, sleep) for repo in sorted(repos)]
+    return [_dispatch_one(repo, tokens, api_for, sleep, mode) for repo in sorted(repos)]
 
 
 def run_dispatch_children() -> int:
@@ -719,7 +988,9 @@ def run_dispatch_children() -> int:
     base: str = os.environ.get("GITHUB_API_URL", "https://api.github.com")
     try:
         results: list[dict[str, Any]] = dispatch_children(repos, package, version, tokens,
-                                                          lambda t: github_api(t, base))
+                                                          lambda t: github_api(t, base),
+                                                          # FORK-ONLY(fork-dispatch-orgs): the forks in rehearsal mode.
+                                                          mode=os.environ.get("RT_MODE", ""))
     except DispatchInputError as e:
         print(f"::error::{e}; nothing was dispatched.")
         return 1
@@ -798,7 +1069,9 @@ def run_route() -> int:
 
 GH_COMMANDS: dict[str, Callable[[], int]] = {
     "route": run_route, "write": run_write, "open-pr": run_open_pr,
-    "dispatch-children": run_dispatch_children, "release-bump": run_release_bump}
+    "dispatch-children": run_dispatch_children, "release-bump": run_release_bump,
+    # FORK-ONLY(rehearsal-mode): the rehearsal's build and publish jobs.
+    "build": run_build, "publish": run_publish}
 
 
 def main(argv: list[str]) -> int:
