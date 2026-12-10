@@ -267,8 +267,12 @@ jobs:
 
   write:
     name: Write the bot branch
-    needs: plan
-    if: ${{ needs.plan.outputs.status == 'write' }}
+    # FORK-ONLY(rehearsal-mode): a rehearsal's own release PR only when check-release says what is merged is
+    # releasable; a bump PR does not wait for it (check-release does not run for one).
+    needs: [plan, check-release]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.status == 'write' &&
+      (needs.plan.outputs.kind != 'release' || needs.check-release.outputs.should_release == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -327,7 +331,10 @@ jobs:
   open-pr:
     name: Open the PR so its CI runs
     needs: write
-    if: ${{ needs.write.outputs.open_pr_flag == 'true' }}
+    # FORK-ONLY(rehearsal-mode): a status check, because write needs check-release here, which a bump skips, and a
+    # bare condition's implicit success() fails on any skipped job upstream.
+    if: >-
+      ${{ !cancelled() && needs.write.result == 'success' && needs.write.outputs.open_pr_flag == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: {}
@@ -371,13 +378,17 @@ jobs:
   # caller's release tooling on the caller's default branch with read access only.
   # A plan that is waiting (a parent's release is still pending) checks too: the parent holds back only the bump, not
   # the repository's own merged commits that week. A plan problem fails the plan job, so notify posts workflow_error.
+  # FORK-ONLY(rehearsal-mode): a rehearsal checks too (release-bump stays live-only), and gates the write job of the
+  # release PR its plan opened (plan kind release); a quiet week then opens no PR and posts nothing.
   check-release:
     name: Check for a release
     needs: [route, plan]
     if: >-
-      ${{ !cancelled() && inputs.mode == 'live' && (needs.route.outputs.route == 'release' ||
+      ${{ !cancelled() && (inputs.mode == 'live' || inputs.mode == 'rehearsal') &&
+      (needs.route.outputs.route == 'release' ||
       (needs.route.outputs.route == 'bump' && needs.route.outputs.check == 'true' &&
-      (needs.plan.outputs.status == 'noop' || needs.plan.outputs.status == 'waiting'))) }}
+      ((needs.plan.outputs.status == 'noop' || needs.plan.outputs.status == 'waiting') ||
+      needs.plan.outputs.kind == 'release'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

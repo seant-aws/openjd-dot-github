@@ -91,7 +91,8 @@ class TestWorkflow(TestCase):
         check = _expression(_scalar(GH.job("check-release")["if"]))
         # The bump PR's merge, a release dispatch, and a schedule or check dispatch whose bump had nothing to do.
         self.assertIn("needs.route.outputs.route == 'release'", check)
-        self.assertIn("needs.route.outputs.check == 'true' && (needs.plan.outputs.status == 'noop'", check)
+        # On this fork-testing branch the plan's own rehearsal release PR (kind release) is checked as well.
+        self.assertIn("needs.route.outputs.check == 'true' && ((needs.plan.outputs.status == 'noop'", check)
         self.assertIn("RT_CHECK", _children(GH.step("route", "Route the event")["env"]))
         self.assertIn("check", GH.inputs())
 

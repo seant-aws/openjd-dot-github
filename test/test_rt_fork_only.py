@@ -62,6 +62,9 @@ EXPECTED: list[tuple[str, str]] = [
     (".github/workflows/ojd_release_train.yml", "rehearsal-mode"),  # this paragraph.
     (".github/workflows/ojd_release_train.yml", "rehearsal-mode"),  # rehearsal too, on this fork-testing branch.
     (".github/workflows/ojd_release_train.yml", "rehearsal-mode"),  # a rehearsal plans its own release PR ...
+    (".github/workflows/ojd_release_train.yml", "rehearsal-mode"),  # write waits for check-release on a release PR.
+    (".github/workflows/ojd_release_train.yml", "rehearsal-mode"),  # open-pr's status check (write needs check-release).
+    (".github/workflows/ojd_release_train.yml", "rehearsal-mode"),  # check-release runs in rehearsal mode too.
     (".github/workflows/ojd_release_train.yml", "rehearsal-mode"),  # the rehearsal's build.
     (".github/workflows/ojd_release_train.yml", "rehearsal-mode"),  # the rehearsal's publish.
     (".github/workflows/ojd_release_train.yml", "rehearsal-mode"),  # after the rehearsal's publish; live mode ...
