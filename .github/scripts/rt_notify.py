@@ -97,6 +97,9 @@ def payload(env: dict[str, str], found_on_pypi: bool | None = None) -> dict[str,
     if event == "release_pr_opened":
         title, status, reason, link = (f"{repo} release PR ready to approve", "awaiting approval",
                                        f"Release: Bump opened release PR #{pr}", pr_link)
+        # FORK-ONLY(rehearsal-mode): the rehearsal's own release PR, opened by the write job without a PR token.
+        if env.get("RT_PR_DEFAULT_TOKEN", "") == "true":
+            reason += " with the default token; CI needs Approve and run"
     elif event == "bump_pr_opened":
         verb: str = "updated" if env.get("RT_PR_ACTION", "") in ("reopen", "update") else "opened"
         reason = f"the release train {verb} bump PR #{pr}"

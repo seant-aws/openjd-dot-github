@@ -10,6 +10,12 @@ import re
 from typing import Any
 from unittest import TestCase, main as unittest_main
 
+import io
+import os
+from unittest import mock
+
+import rt_helpers
+import rt_notify
 from rt_helpers import WORKFLOWS, Workflow, _children, _expression, _scalar
 
 GH = Workflow((WORKFLOWS / "ojd_release_train.yml").read_text())
@@ -144,6 +150,42 @@ class TestRehearsalJobGraph(TestCase):
         self.assertEqual((results["check-release"], results["write"], results["release-bump"]),
                          ("success", "skipped", "success"))
         self.assertEqual(posts, [])
+
+
+class TestRehearsalReleasePrWithoutAPrToken(TestCase):
+    """The rehearsal's own release PR opened by the write job with GITHUB_TOKEN (no PR token) is posted once."""
+
+    def test_a_release_pr_is_posted_once_on_either_path(self) -> None:
+        check = {"check-release": {"should_release": "true", "next_tag": "0.19.1"}}
+        token = dict(SCHEDULED, **check)
+        no_token = dict(SCHEDULED, write={"open_pr": "", "open_pr_flag": "false", "pr_number": "42",
+                                          "pr_action": "create"}, **check)
+        for name, outputs, open_pr, pr, default in (("PR token", token, "success", "41", "false"),
+                                                    ("no PR token", no_token, "skipped", "42", "true")):
+            with self.subTest(name):
+                results, posts = rt_helpers.simulate(GH, {"mode": "rehearsal"}, outputs, "seant-aws/openjd-cli")
+                self.assertEqual(results["open-pr"], open_pr)
+                self.assertEqual([(p["RT_EVENT"], p["RT_PR"], p["RT_PR_DEFAULT_TOKEN"]) for p in posts],
+                                 [("release_pr_opened", pr, default)])
+
+    def test_its_reason_says_ci_waits_for_a_maintainer(self) -> None:
+        sent: list[dict[str, str]] = []
+
+        def opener(req: object, timeout: float) -> object:
+            import json
+            sent.append(json.loads(req.data))  # type: ignore[attr-defined]
+            answer = mock.MagicMock()
+            answer.__enter__.return_value.status = 200
+            return answer
+
+        values = {"RT_EVENT": "release_pr_opened", "RT_PR": "42", "RT_PR_DEFAULT_TOKEN": "true",
+                  "GITHUB_REPOSITORY": "seant-aws/openjd-cli", "GITHUB_REPOSITORY_OWNER": "seant-aws",
+                  "RT_SLACK_WEBHOOK": "https://hooks.slack.example/x"}
+        with mock.patch.dict(os.environ, values, clear=True), mock.patch("sys.stdout", io.StringIO()):
+            rt_notify.main(opener=opener, sleep=lambda s: None)
+        self.assertEqual((sent[0]["title"], sent[0]["reason"]),
+                         ("[fork test] 📦 seant-aws/openjd-cli release PR ready to approve",
+                          "Release: Bump opened release PR #42 with the default token; CI needs Approve and run"))
 
 
 if __name__ == "__main__":

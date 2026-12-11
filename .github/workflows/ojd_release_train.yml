@@ -675,13 +675,14 @@ jobs:
       # FORK-ONLY(rehearsal-mode): or the rehearsal's own release PR.
       - name: "Notify: release PR opened"
         if: >-
-          ${{ needs.route.outputs.route == 'release-pr-opened' ||
-          (needs.plan.outputs.kind == 'release' && needs.open-pr.outputs.pr_number != '') }}
+          ${{ needs.route.outputs.route == 'release-pr-opened' || (needs.plan.outputs.kind == 'release' &&
+          (needs.open-pr.outputs.pr_number != '' || needs.write.outputs.pr_number != '')) }}
         continue-on-error: true
         timeout-minutes: 2
         env:
           RT_EVENT: release_pr_opened
-          RT_PR: ${{ needs.route.outputs.pr || needs.open-pr.outputs.pr_number }}
+          RT_PR: ${{ needs.route.outputs.pr || needs.open-pr.outputs.pr_number || needs.write.outputs.pr_number }}
+          RT_PR_DEFAULT_TOKEN: ${{ needs.open-pr.outputs.pr_number == '' && needs.write.outputs.pr_number != '' }}
           RT_VERSION: ${{ needs.route.outputs.version }}
           RT_SLACK_WEBHOOK: ${{ secrets.slack_webhook }}
           RT_SLACK_WEBHOOK_ACTION: ${{ secrets.slack_webhook_action }}
