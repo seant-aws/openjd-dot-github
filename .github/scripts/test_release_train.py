@@ -1,0 +1,775 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# Tests of release_train.py against an in-memory GitHub, PyPI, crates.io and Slack.
+# Run from .github/scripts with: python -m pytest
+from __future__ import annotations
+
+import base64
+import io
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+import release_train as rt  # noqa: E402
+
+T: datetime = datetime(2026, 12, 16, 3, 7, tzinfo=UTC)  # a Wednesday
+OWN: str = "OpenJobDescription/.github"
+MODEL: str = "OpenJobDescription/openjd-model-for-python"
+SESSIONS: str = "OpenJobDescription/openjd-sessions-for-python"
+CLI: str = "OpenJobDescription/openjd-cli"
+WA: str = "aws-deadline/deadline-cloud-worker-agent"
+RS: str = "OpenJobDescription/openjd-rs"
+BOT: str = "train-bot"
+
+CARGO: str = """[package]
+name = "openjd-python"
+
+[dependencies]
+openjd-expr = "0.18.1"
+openjd-model = "0.18.0"
+openjd-sessions = "0.12.1"
+pyo3 = "0.25"
+"""
+SESSIONS_PY: str = """[project]
+name = "openjd-sessions"
+dependencies = [
+  "pywin32 >= 307; platform_system == 'Windows'",
+  # 0.15 is the floor
+  "openjd-model >= 0.15,< 0.16",
+]
+"""
+CLI_PY: str = """[project]
+dependencies = [
+  "openjd-sessions >= 0.13,< 0.16",
+  "openjd-model >= 0.13,< 0.16"
+]
+"""
+WA_PY: str = """[project]
+dependencies = [
+    # 0.15.0 requires openjd-model 0.15.
+    "openjd-sessions == 0.15.0",
+    "openjd-model >= 0.15, < 0.16",
+]
+"""
+
+
+def iso(t: datetime) -> str:
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def release(
+    tag: str, published: datetime, prerelease: bool = False, assets: list[datetime] | None = None
+) -> dict[str, Any]:
+    return {
+        "tag_name": tag,
+        "published_at": iso(published),
+        "draft": False,
+        "prerelease": prerelease,
+        "html_url": f"https://github.com/x/releases/tag/{tag}",
+        "assets": [{"created_at": iso(a)} for a in assets or []],
+    }
+
+
+def pr(
+    number: int,
+    ref: str,
+    full: str,
+    created: datetime,
+    title: str = "t",
+    sha: str = "head1",
+    merged: datetime | None = None,
+    state: str = "open",
+) -> dict[str, Any]:
+    return {
+        "number": number,
+        "title": title,
+        "state": state,
+        "created_at": iso(created),
+        "merged_at": iso(merged) if merged else None,
+        "merge_commit_sha": f"m{number}",
+        "head": {"ref": ref, "sha": sha, "repo": {"full_name": full}},
+    }
+
+
+def run(
+    rid: int,
+    created: datetime,
+    status: str = "completed",
+    conclusion: str = "success",
+    name: str = "Release: Bump",
+    attempt: int = 1,
+    head_sha: str = "",
+) -> dict[str, Any]:
+    return {
+        "id": rid,
+        "created_at": iso(created),
+        "updated_at": iso(created + timedelta(minutes=2)),
+        "run_started_at": iso(created),
+        "status": status,
+        "conclusion": conclusion,
+        "name": name,
+        "run_attempt": attempt,
+        "head_sha": head_sha,
+        "display_title": name,
+    }
+
+
+class Hub:
+    """An in-memory GitHub REST API: the reads the train makes and the writes it records."""
+
+    def __init__(self) -> None:
+        old: datetime = T - timedelta(days=10)
+        self.data: dict[str, dict[str, Any]] = {}
+        for full, files, tags in (
+            (MODEL, {rt.CARGO_TOML: CARGO}, ["0.15.0"]),
+            (SESSIONS, {"pyproject.toml": SESSIONS_PY}, ["0.15.0"]),
+            (CLI, {"pyproject.toml": CLI_PY}, ["0.14.0"]),
+            (WA, {"pyproject.toml": WA_PY}, ["0.33.0"]),
+            (RS, {}, []),
+        ):
+            self.data[full] = {
+                "releases": [release(t, old) for t in tags],
+                "pulls": [],
+                "runs": {},
+                "files": {
+                    (b, p): t for p, t in files.items() for b in ("mainline", "main", "head1")
+                },
+                "refs": {"mainline": "base1", "main": "base1"},
+                "commits": {},
+                "ci": [],
+                "jobs": {},
+                "compare": {},
+                "logs": {},
+            }
+        self.data[SESSIONS]["files"][("0.15.0", "pyproject.toml")] = SESSIONS_PY
+        self.writes: list[tuple[str, str, Any]] = []
+        self.fail: dict[str, int] = {}  # path regex -> HTTP status raised for a GET
+        self.user_reads: int = 0
+
+    def repo(self, full: str) -> dict[str, Any]:
+        return self.data[full]
+
+    def api(self, token: str) -> rt.Api:
+        return lambda method, path, body=None: self.request(method, path, body, token)
+
+    def request(self, method: str, path: str, body: Any = None, token: str = rt.TOKEN) -> Any:
+        for pattern, status in self.fail.items():
+            if method == "GET" and re.search(pattern, path):
+                raise rt.ApiError(status, f"GET {path}: HTTP {status}")
+        if method != "GET":
+            self.writes.append((method, path, body))
+        if path == "/user":
+            self.user_reads += 1
+            return {"login": BOT, "id": 7}
+        m = re.fullmatch(r"/repos/([^/]+/[^/]+)(/.*)", path)
+        assert m, path
+        full, rest = m.group(1), m.group(2)
+        d: dict[str, Any] = self.data[full]
+        if rest.startswith("/releases"):
+            return d["releases"]
+        if rest.startswith("/pulls?state="):
+            query: dict[str, str] = dict(q.split("=", 1) for q in rest.split("?", 1)[1].split("&"))
+            found: list[dict[str, Any]] = [
+                p
+                for p in d["pulls"]
+                if p["state"] == query["state"]
+                and (
+                    "head" not in query
+                    or query["head"] == f"{full.split('/')[0]}:{p['head']['ref']}"
+                )
+            ]
+            # Newest update first, a page at a time, as GitHub answers `sort=updated&direction=desc`.
+            found.sort(key=lambda p: str(p.get("updated_at") or p["created_at"]), reverse=True)
+            size, page = int(query.get("per_page", "30")), int(query.get("page", "1"))
+            return found[(page - 1) * size : page * size]
+        if c := re.fullmatch(r"/actions/jobs/(\d+)/logs", rest):
+            if int(c.group(1)) not in d["logs"]:
+                raise rt.ApiError(404, "no log")
+            return d["logs"][int(c.group(1))]
+        if (w := re.fullmatch(r"/actions/workflows/([^/]+)/runs.*", rest)) and method == "GET":
+            return {"workflow_runs": d["runs"].get(w.group(1), [])}
+        if c := re.fullmatch(r"/contents/(.+)\?ref=(.+)", rest):
+            key = (c.group(2), c.group(1))
+            if key not in d["files"]:
+                raise rt.ApiError(404, "no such file")
+            return {"content": base64.b64encode(d["files"][key].encode()).decode()}
+        if c := re.fullmatch(r"/compare/(.+)\.\.\.(.+)", rest):
+            return {"status": d["compare"].get((c.group(1), c.group(2)), "behind")}
+        if c := re.fullmatch(r"/pulls/(\d+)/commits.*", rest):
+            return d["commits"].get(int(c.group(1)), [{"author": {"login": BOT}}])
+        if c := re.fullmatch(r"/git/ref/heads/(.+)", rest):
+            if c.group(1) not in d["refs"]:
+                raise rt.ApiError(404, "no ref")
+            return {"object": {"sha": d["refs"][c.group(1)]}}
+        if re.fullmatch(r"/git/commits/\w+", rest) and method == "GET":
+            return {"tree": {"sha": "tree1"}}
+        if c := re.fullmatch(r"/actions/runs\?head_sha=(\w+).*", rest):
+            return {"workflow_runs": [r for r in d["ci"] if r["head_sha"] == c.group(1)]}
+        if c := re.fullmatch(r"/actions/runs/(\d+)/jobs.*", rest):
+            return {"jobs": d["jobs"].get(int(c.group(1)), [])}
+        if rest == "/git/trees":
+            return {"sha": "tree2"}
+        if rest == "/git/commits":
+            return {"sha": "commit2"}
+        if rest == "/git/refs":
+            d["refs"][body["ref"].removeprefix("refs/heads/")] = body["sha"]
+            return {}
+        if rest == "/pulls" and method == "POST":
+            number: int = 200 + len([w for w in self.writes if w[1].endswith("/pulls")])
+            return pr(number, body["head"], full, T, title=body["title"], sha="commit2")
+        if c := re.fullmatch(r"/git/refs/heads/(.+)", rest):
+            d["refs"].pop(c.group(1), None)
+            return None
+        return None
+
+    def wrote(self, method: str, suffix: str) -> list[Any]:
+        return [b for m, p, b in self.writes if m == method and p.endswith(suffix)]
+
+
+class Reg(rt.Registry):
+    def __init__(self) -> None:
+        self.crates: dict[str, str] = {
+            "openjd-expr": "0.18.1",
+            "openjd-model": "0.18.0",
+            "openjd-sessions": "0.12.1",
+        }
+        self.crate_time: datetime = T - timedelta(days=10)
+        self.pypi: dict[tuple[str, str], datetime] = {}
+
+    def newest_crate(self, crate: str) -> tuple[str, datetime]:
+        return self.crates[crate], self.crate_time
+
+    def pypi_upload(self, package: str, version: str) -> datetime | None:
+        return self.pypi.get((package, version), T - timedelta(days=9))
+
+
+def make(
+    hub: Hub,
+    reg: Reg | None = None,
+    *,
+    dry: bool = False,
+    cfg: rt.Config | None = None,
+) -> rt.Train:
+    def rust(r: rt.Repo, c: dict[str, str]) -> dict[str, str]:
+        return {f: f"{f} {c}" for f in rt.RUST_FILES}
+
+    return rt.Train(
+        cfg or rt.config(),
+        hub.api,
+        reg or Reg(),
+        dry=dry,
+        bump_rust=rust,
+    )
+
+
+# -- pins -------------------------------------------------------------------------------------------------------
+
+
+def test_model_moves_every_crate_to_its_newest_release_including_a_patch() -> None:
+    current = {"openjd-expr": "0.18.1", "openjd-model": "0.18.0", "openjd-sessions": "0.12.1"}
+    newest = {"openjd-expr": "0.18.2", "openjd-model": "0.18.0", "openjd-sessions": "0.13.0"}
+    assert rt.model_pins(current, newest) == {
+        "openjd-expr": "0.18.2",
+        "openjd-model": "0.18.0",
+        "openjd-sessions": "0.13.0",
+    }
+
+
+def test_model_never_moves_a_crate_down() -> None:
+    assert rt.model_pins({"openjd-model": "0.19.0"}, {"openjd-model": "0.18.0"}) == {
+        "openjd-model": "0.19.0"
+    }
+
+
+def test_sessions_moves_both_bounds_on_a_new_model_minor() -> None:
+    assert rt.sessions_pin(">= 0.15,< 0.16", "0.16.2") == ">= 0.16,< 0.17"
+
+
+def test_sessions_keeps_its_range_for_a_patch_it_admits() -> None:
+    assert rt.sessions_pin(">= 0.15,< 0.16", "0.15.3") == ">= 0.15,< 0.16"
+
+
+def test_cli_raises_only_the_upper_bound() -> None:
+    assert rt.cli_pin(">= 0.13,< 0.15", "0.15.2") == ">= 0.13,< 0.16"
+
+
+def test_cli_keeps_a_range_that_admits_the_newest() -> None:
+    assert rt.cli_pin(">= 0.13,< 0.15", "0.14.9") == ">= 0.13,< 0.15"
+
+
+def test_wa_pins_sessions_exactly_and_copies_the_model_range_from_the_sessions_tag() -> None:
+    assert rt.wa_pins("== 0.15.0", ">= 0.15, < 0.16", "0.16.1", ">= 0.16,< 0.17") == (
+        "== 0.16.1",
+        ">= 0.16,< 0.17",
+    )
+
+
+def test_wa_keeps_its_model_text_when_the_ranges_are_equal() -> None:
+    assert rt.wa_pins("== 0.15.0", ">= 0.15, < 0.16", "0.15.1", ">=0.15,<0.16") == (
+        "== 0.15.1",
+        ">= 0.15, < 0.16",
+    )
+
+
+def test_find_python_by_name_skips_comments_and_markers_and_set_python_changes_only_the_spec() -> (
+    None
+):
+    assert rt.find_python(SESSIONS_PY, "openjd_model") == (
+        "openjd-model >= 0.15,< 0.16",
+        ">= 0.15,< 0.16",
+    )
+    out: str = rt.set_python(SESSIONS_PY, "openjd-model", ">= 0.16,< 0.17")
+    assert out == SESSIONS_PY.replace(
+        '"openjd-model >= 0.15,< 0.16"', '"openjd-model >= 0.16,< 0.17"'
+    )
+    assert rt.find_python(SESSIONS_PY, "openjd-cli") is None
+
+
+def test_find_cargo_reads_the_dependencies_table() -> None:
+    assert rt.find_cargo(CARGO, "openjd-sessions") == "0.12.1"
+    out: str = rt.set_cargo(CARGO, "openjd-sessions", "0.13.0")
+    assert out == CARGO.replace('openjd-sessions = "0.12.1"', 'openjd-sessions = "0.13.0"')
+
+
+def test_rust_bump_installs_the_cargo_about_cli_and_regenerates_the_licenses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ran: list[list[str]] = []
+
+    def clone(repo: rt.Repo, into: Path, full_history: bool) -> Path:
+        (into / "rust-bindings").mkdir(parents=True)
+        (into / rt.CARGO_TOML).write_text(CARGO, encoding="utf-8")
+        (into / "Cargo.lock").write_text("lock", encoding="utf-8")
+        (into / "THIRD-PARTY-LICENSES.txt").write_text("licenses", encoding="utf-8")
+        return into
+
+    def run(args: list[str], cwd: Path | None = None, check: bool = True) -> Any:
+        ran.append(list(args))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(rt, "_clone", clone)
+    monkeypatch.setattr(rt, "_run", run)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    out: dict[str, str] = rt.rust_bump(rt.config().repos["model"], {"openjd-sessions": "0.12.2"})
+    assert ran == [
+        ["cargo", "update", "--quiet", "-p", "openjd-sessions"],
+        [
+            "cargo",
+            "install",
+            "--quiet",
+            "cargo-about",
+            "--version",
+            "0.9.3",
+            "--locked",
+            "--features",
+            "cli",
+        ],
+        ["bash", "scripts/check_third_party_licenses.sh", "--update"],
+    ]
+    assert 'openjd-sessions = "0.12.2"' in out[rt.CARGO_TOML]
+
+
+def test_branch_name_is_a_hash_of_the_sorted_targets() -> None:
+    a = rt.branch_name({"openjd-sessions": "== 0.16.1", "openjd-model": ">= 0.16,< 0.17"})
+    b = rt.branch_name({"openjd-model": ">= 0.16,< 0.17", "openjd-sessions": "== 0.16.1"})
+    assert a == b and re.fullmatch(r"release-train/bump-[0-9a-f]{8}", a)
+    assert rt.branch_name({"openjd-model": ">= 0.17,< 0.18"}) != rt.branch_name(
+        {"openjd-model": ">= 0.16,< 0.17"}
+    )
+
+
+def test_a_quiet_run_writes_nothing() -> None:
+    hub = Hub()
+    train = make(hub)
+    assert train.run() == 0
+    assert hub.writes == []
+
+
+def _open_train_pr(
+    hub: Hub,
+    full: str,
+    number: int = 7,
+    sha: str = "head1",
+    created: datetime = T - timedelta(days=1),
+) -> dict[str, Any]:
+    p = pr(
+        number,
+        "release-train/bump-0000aaaa",
+        full,
+        created,
+        "feat!: Require openjd-model 0.16",
+        sha,
+    )
+    hub.repo(full)["pulls"].append(p)
+    return p
+
+
+# -- edge -------------------------------------------------------------------------------------------------------
+
+
+def _model_0_16(hub: Hub, published: datetime = T - timedelta(days=2)) -> None:
+    hub.repo(MODEL)["releases"].append(release("0.16.0", published))
+
+
+def test_edge_opens_a_fresh_branch_from_the_base_head_with_only_the_pin_file() -> None:
+    hub = Hub()
+    _model_0_16(hub)
+    tgt = {"openjd-model": ">= 0.16,< 0.17"}
+    hub.repo(SESSIONS)["refs"][rt.branch_name(tgt)] = "leftover"  # a partial step of an earlier run
+    train = make(hub)
+    train.run()
+    ref_deletes = [p for m, p, _ in hub.writes if m == "DELETE" and SESSIONS in p]
+    assert ref_deletes == [f"/repos/{SESSIONS}/git/refs/heads/{rt.branch_name(tgt)}"]
+    trees = [b for m, p, b in hub.writes if p == f"/repos/{SESSIONS}/git/trees"]
+    assert [e["path"] for e in trees[0]["tree"]] == ["pyproject.toml"]
+    assert '"openjd-model >= 0.16,< 0.17"' in trees[0]["tree"][0]["content"]
+    commit = [b for m, p, b in hub.writes if p == f"/repos/{SESSIONS}/git/commits"][0]
+    assert commit["parents"] == ["base1"]
+    assert commit["message"].endswith(f"Signed-off-by: {BOT} <7+{BOT}@users.noreply.github.com>")
+    pulls = [b for m, p, b in hub.writes if p == f"/repos/{SESSIONS}/pulls"]
+    assert pulls == [
+        {
+            "title": "feat!: Require openjd-model 0.16",
+            "head": rt.branch_name(tgt),
+            "base": "mainline",
+            "body": pulls[0]["body"],
+        }
+    ]
+
+
+def test_edge_waits_for_the_parent_on_pypi_upstream() -> None:
+    hub = Hub()
+    _model_0_16(hub)
+
+    class Late(Reg):
+        def pypi_upload(self, package: str, version: str) -> datetime | None:
+            return None if version == "0.16.0" else T - timedelta(days=9)
+
+    train = make(hub, Late())
+    train.run()
+    assert hub.wrote("POST", "/pulls") == []
+    assert any("sessions: waiting for model on PyPI" in line for line in train.log)
+
+
+def test_edge_does_not_reopen_a_pr_a_human_closed() -> None:
+    hub = Hub()
+    _model_0_16(hub)
+    branch = rt.branch_name({"openjd-model": ">= 0.16,< 0.17"})
+    hub.repo(SESSIONS)["pulls"].append(
+        pr(8, branch, SESSIONS, T - timedelta(days=1), state="closed")
+    )
+    train = make(hub)
+    train.run()
+    assert hub.wrote("POST", f"{SESSIONS}/pulls") == []
+
+
+def test_edge_closes_an_untouched_pr_once_the_pins_are_current() -> None:
+    hub = Hub()
+    _open_train_pr(hub, SESSIONS)
+    train = make(hub)
+    train.run()
+    assert hub.wrote("PATCH", f"{SESSIONS}/pulls/7") == [{"state": "closed"}]
+    assert any(
+        p.endswith("/git/refs/heads/release-train/bump-0000aaaa")
+        for m, p, _ in hub.writes
+        if m == "DELETE"
+    )
+
+
+def test_edge_leaves_a_human_touched_pr_open() -> None:
+    hub = Hub()
+    _open_train_pr(hub, SESSIONS)
+    hub.repo(SESSIONS)["commits"][7] = [
+        {"author": {"login": BOT}},
+        {"author": {"login": "a-person"}},
+    ]
+    train = make(hub)
+    train.run()
+    assert hub.writes == []
+
+
+def test_edge_supersedes_an_untouched_pr_with_older_pins() -> None:
+    hub = Hub()
+    hub.repo(MODEL)["releases"].append(release("0.17.0", T - timedelta(days=2)))
+    _open_train_pr(hub, SESSIONS, sha="old")
+    hub.repo(SESSIONS)["files"][("old", "pyproject.toml")] = SESSIONS_PY.replace(
+        "0.15,< 0.16", "0.16,< 0.17"
+    )
+    train = make(hub)
+    train.run()
+    new = hub.wrote("POST", f"{SESSIONS}/pulls")
+    assert len(new) == 1 and new[0]["title"] == "feat!: Require openjd-model 0.17"
+    assert hub.wrote("PATCH", f"{SESSIONS}/pulls/7") == [{"state": "closed"}]
+    assert "superseded by #" in hub.wrote("POST", f"{SESSIONS}/issues/7/comments")[0]["body"]
+
+
+def test_edge_supersedes_every_untouched_open_train_pr_and_keeps_a_touched_one() -> None:
+    hub = Hub()
+    hub.repo(MODEL)["releases"].append(release("0.17.0", T - timedelta(days=2)))
+    for number in (5, 6, 7):
+        p = _open_train_pr(hub, SESSIONS, number=number, sha="old")
+        p["head"]["ref"] = f"release-train/bump-0000000{number}"
+    hub.repo(SESSIONS)["files"][("old", "pyproject.toml")] = SESSIONS_PY
+    hub.repo(SESSIONS)["commits"][6] = [{"author": {"login": "a-person"}}]
+    train = make(hub)
+    train.run()
+    assert len(hub.wrote("POST", f"{SESSIONS}/pulls")) == 1
+    closed = [p for m, p, b in hub.writes if m == "PATCH" and b == {"state": "closed"}]
+    assert sorted(closed) == [f"/repos/{SESSIONS}/pulls/5", f"/repos/{SESSIONS}/pulls/7"]
+
+
+def test_wa_targets_copy_the_model_range_from_the_sessions_tag() -> None:
+    hub = Hub()
+    hub.repo(SESSIONS)["releases"].append(release("0.16.1", T - timedelta(days=2)))
+    hub.repo(SESSIONS)["files"][("0.16.1", "pyproject.toml")] = SESSIONS_PY.replace(
+        "0.15,< 0.16", "0.16,< 0.17"
+    )
+    train = make(hub)
+    train.run()
+    pulls = hub.wrote("POST", f"{WA}/pulls")
+    assert [p["title"] for p in pulls] == [
+        "chore(deps): bump openjd-sessions to 0.16.1 and openjd-model to 0.16"
+    ]
+    assert "comment above the openjd-sessions pin is not updated" in pulls[0]["body"]
+    tree = hub.wrote("POST", f"{WA}/git/trees")[0]["tree"][0]["content"]
+    assert '"openjd-sessions == 0.16.1"' in tree and '"openjd-model >= 0.16,< 0.17"' in tree
+    assert "# 0.15.0 requires openjd-model 0.15." in tree
+
+
+def test_cli_waits_until_both_parents_settle_then_gets_one_pr() -> None:
+    hub = Hub()
+    hub.repo(SESSIONS)["releases"].append(release("0.15.4", T - timedelta(days=2)))
+    _model_0_16(hub)  # sessions now has a pending edge of its own: settling
+    train = make(hub)
+    train.run()
+    assert hub.wrote("POST", f"{CLI}/pulls") == []
+    assert any(line.startswith("cli: waiting for sessions") for line in train.log)
+
+
+def test_model_edge_bumps_the_crates_with_the_lock_and_license_files() -> None:
+    hub, reg = Hub(), Reg()
+    reg.crates["openjd-expr"] = "0.18.2"
+    train = make(hub, reg)
+    train.run()
+    pulls = hub.wrote("POST", f"{MODEL}/pulls")
+    assert [p["title"] for p in pulls] == [
+        "chore(deps): bump openjd-rs crates (openjd-expr 0.18.2)"
+    ]
+    paths = [e["path"] for e in hub.wrote("POST", f"{MODEL}/git/trees")[0]["tree"]]
+    assert paths == sorted(rt.RUST_FILES)
+
+
+# -- settling, merged bump PRs --------------------------------------------------------------------------------------------
+
+
+def _merged_model_pr(hub: Hub, merged: datetime = T - timedelta(hours=2)) -> None:
+    hub.repo(MODEL)["pulls"].append(
+        pr(
+            9,
+            "release-train/bump-1111bbbb",
+            MODEL,
+            merged - timedelta(hours=1),
+            merged=merged,
+            state="closed",
+        )
+    )
+
+
+def test_a_merged_unreleased_bump_pr_behind_many_closed_prs_holds_the_children() -> None:
+    hub = Hub()
+    _merged_model_pr(hub)
+    _model_0_16(hub, T - timedelta(days=3))  # older than the merge: not its release
+    for n in range(300, 460):  # dependabot churn updated after the merge
+        p = pr(n, f"dependabot/{n}", MODEL, T - timedelta(hours=1), state="closed")
+        p["updated_at"] = iso(T - timedelta(minutes=30))
+        hub.repo(MODEL)["pulls"].append(p)
+    train = make(hub)
+    train.run()
+    assert hub.wrote("POST", f"{SESSIONS}/pulls") == []
+    assert any(line.startswith("sessions: waiting for model") for line in train.log)
+
+
+def test_opening_a_bump_pr_reads_the_user_once() -> None:
+    hub = Hub()
+    _model_0_16(hub)
+    make(hub).run()
+    assert len(hub.wrote("POST", f"{SESSIONS}/pulls")) == 1 and hub.user_reads == 1
+
+
+def test_http_follows_a_redirect_without_the_token_on_another_host() -> None:
+    seen: list[tuple[str, str | None]] = []
+
+    class Body(io.BytesIO):
+        def __enter__(self) -> Body:
+            return self
+
+        def __exit__(self, *a: object) -> None:
+            return None
+
+    def opener(req: Any, timeout: float) -> Any:
+        seen.append((req.full_url, req.get_header("Authorization")))
+        if "api.github.com" in req.full_url:
+            raise urllib.error.HTTPError(
+                req.full_url, 302, "Found", {"Location": "https://blob.example/log?sig=x"}, None  # type: ignore[arg-type]
+            )
+        return Body(b"the log")
+
+    gh = rt.github("secret", opener=opener)
+    assert gh("GET", "/repos/o/r/actions/jobs/1/logs") == "the log"
+    assert seen == [
+        ("https://api.github.com/repos/o/r/actions/jobs/1/logs", "Bearer secret"),
+        ("https://blob.example/log?sig=x", None),
+    ]
+
+
+# -- dry run, config ---------------------------------------------------------------------------------------------
+
+
+def test_a_dry_run_writes_nothing() -> None:
+    hub = Hub()
+    _model_0_16(hub)
+    train = make(hub, dry=True)
+    train.run()
+    assert hub.writes == []
+    assert any("dry run, would open release-train/bump-" in line for line in train.log)
+
+
+STAGING_CONFIG: str = """{
+  "owners": {"OpenJobDescription": "someone", "aws-deadline": "someone"},
+  "branches": {"openjd-rs": "staging", "openjd-model-for-python": "staging",
+               "openjd-sessions-for-python": "staging", "openjd-cli": "staging",
+               "deadline-cloud-worker-agent": "staging"},
+  "prereleases": true, "pypi": false
+}"""
+
+
+def test_a_config_variable_moves_every_repository_and_admits_prereleases() -> None:
+    cfg = rt.config(STAGING_CONFIG)
+    assert {r.owner for r in cfg.repos.values()} == {"someone"} and {
+        r.branch for r in cfg.repos.values()
+    } == {"staging"}
+    assert cfg.prereleases and not cfg.pypi
+    up = rt.config("")
+    assert up.repos["rs"].branch == "main" and up.repos["wa"].owner == "aws-deadline"
+    assert {r.full for r in up.repos.values()} == {MODEL, SESSIONS, CLI, WA, RS}
+    assert not up.prereleases and up.pypi
+
+
+def test_the_branch_of_a_merged_bump_pr_is_deleted_unless_an_open_pr_uses_it() -> None:
+    hub = Hub()
+    _merged_model_pr(hub)
+    hub.repo(MODEL)["refs"]["release-train/bump-1111bbbb"] = "merged1"
+    make(hub).run()
+    deletes = [p for m, p, _ in hub.writes if m == "DELETE" and MODEL in p]
+    assert deletes == [f"/repos/{MODEL}/git/refs/heads/release-train/bump-1111bbbb"]
+    hub = Hub()
+    _merged_model_pr(hub)
+    hub.repo(MODEL)["refs"]["release-train/bump-1111bbbb"] = "open1"
+    hub.repo(MODEL)["pulls"].append(pr(10, "release-train/bump-1111bbbb", MODEL, T))
+    hub.repo(MODEL)["commits"][10] = [{"author": {"login": "a-person"}}]  # so edge() keeps #10 open
+    make(hub).run()
+    assert [p for m, p, _ in hub.writes if m == "DELETE" and MODEL in p] == []
+
+
+def test_a_new_bump_pr_on_the_branch_name_of_an_earlier_merged_pr_keeps_its_branch() -> None:
+    # Pins moved back and forth: the new targets are those of an earlier merged PR, so the new PR reuses its branch
+    # name. Deleting the merged PR's branch would close the new PR.
+    reg = Reg()
+    reg.crates["openjd-expr"] = "0.18.2"
+    probe = Hub()
+    make(probe, reg).run()
+    branch: str = probe.wrote("POST", f"{MODEL}/git/refs")[0]["ref"].removeprefix("refs/heads/")
+    hub = Hub()
+    merged: datetime = T - timedelta(days=2)
+    hub.repo(MODEL)["pulls"].append(
+        pr(9, branch, MODEL, merged - timedelta(hours=1), merged=merged, state="closed")
+    )
+    _model_0_16(hub, T - timedelta(days=1))  # the merged PR's release
+    train = make(hub, reg)
+    assert train.run() == 0
+    assert not [line for line in train.log if "ERROR" in line]
+    assert len(hub.wrote("POST", f"{MODEL}/pulls")) == 1
+    assert [p for m, p, _ in hub.writes if m == "DELETE" and MODEL in p] == []
+    assert branch in hub.repo(MODEL)["refs"]
+
+
+# -- config, tokens -------------------------------------------------------------------------------------------
+
+
+def test_an_unknown_config_key_is_refused() -> None:
+    with pytest.raises(ValueError, match="RELEASE_TRAIN_CONFIG takes an object with keys"):
+        rt.config('{"owner": "someone"}')
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        pytest.param("[]", "must be a JSON object", id="not-an-object"),
+        pytest.param('{"owners": ["someone"]}', "owners must be an object", id="owners-list"),
+        pytest.param('{"branches": "rt-ci"}', "branches must be an object", id="branches-string"),
+        pytest.param(
+            '{"owners": {"someone": "x"}}', "owners has unknown key 'someone'", id="owner-key"
+        ),
+        pytest.param(
+            '{"branches": {"openjd": "x"}}', "branches has unknown key 'openjd'", id="branch-key"
+        ),
+        pytest.param(
+            '{"owners": {"aws-deadline": "a/b"}}', "owners.aws-deadline", id="owner-slash"
+        ),
+        pytest.param('{"owners": {"aws-deadline": ""}}', "owners.aws-deadline", id="owner-empty"),
+        pytest.param('{"owners": {"aws-deadline": 7}}', "owners.aws-deadline", id="owner-number"),
+        pytest.param(
+            '{"branches": {"openjd-cli": "a..b"}}', "branches.openjd-cli", id="branch-dots"
+        ),
+        pytest.param(
+            '{"branches": {"openjd-cli": "a b"}}', "branches.openjd-cli", id="branch-space"
+        ),
+        pytest.param(
+            '{"prereleases": "true"}', "prereleases must be true or false", id="flag-string"
+        ),
+        pytest.param('{"pypi": 0}', "pypi must be true or false", id="flag-number"),
+        pytest.param('{"pypi": null}', "pypi must be true or false", id="flag-null"),
+    ],
+)
+def test_a_malformed_config_is_refused(text: str, message: str) -> None:
+    with pytest.raises(ValueError, match=re.escape(message)):
+        rt.config(text)
+
+
+def test_a_config_branch_may_hold_a_slash() -> None:
+    cfg = rt.config('{"branches": {"openjd-cli": "release/rt-ci"}}')
+    assert cfg.repos["cli"].branch == "release/rt-ci" and cfg.repos["wa"].branch == "mainline"
+
+
+def test_set_python_refuses_a_requirement_it_cannot_place_on_one_line() -> None:
+    twice: str = (
+        SESSIONS_PY + '\n[project.optional-dependencies]\ntest = ["openjd-model >= 0.15,< 0.16"]\n'
+    )
+    with pytest.raises(RuntimeError, match="cannot find the one line"):
+        rt.set_python(twice, "openjd-model", ">= 0.16,< 0.17")
+
+
+def test_the_workflow_passes_ci_token_for_both_organizations() -> None:
+    workflow: str = (Path(__file__).parents[1] / "workflows" / "release_train.yml").read_text()
+    assert "          CI_TOKEN: ${{ secrets.CI_TOKEN }}\n" in workflow
+    assert (
+        "          CI_TOKEN_AWS_DEADLINE: ${{ secrets.CI_TOKEN_AWS_DEADLINE || secrets.CI_TOKEN }}\n"
+        in workflow
+    )
+    assert "RELEASE_TRAIN_TOKEN" not in workflow
+    tokens = {k: r.token_env for k, r in rt.config().repos.items()}
+    assert tokens == {
+        "rs": "CI_TOKEN",
+        "model": "CI_TOKEN",
+        "sessions": "CI_TOKEN",
+        "cli": "CI_TOKEN",
+        "wa": "CI_TOKEN_AWS_DEADLINE",
+    }

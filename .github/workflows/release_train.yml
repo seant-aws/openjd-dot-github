@@ -1,0 +1,59 @@
+# The OpenJD release train: one run reads GitHub, PyPI and crates.io and moves a weekly release
+# through openjd-rs -> openjd-model -> openjd-sessions -> {openjd-cli, deadline-cloud-worker-agent}. All the logic
+# is in .github/scripts/release_train.py (tests: .github/workflows/code_quality.yml).
+#
+# A person merges every PR. The train opens the dependency bump PRs (release-train/bump-* branches); a person
+# runs each repository's own "Release: Bump".
+#
+# Runs only when dispatched. A dry run writes nothing.
+# Secrets:
+#   CI_TOKEN                the machine user's token. It needs push and pull requests on
+#                           openjd-model-for-python, openjd-sessions-for-python, openjd-cli and
+#                           deadline-cloud-worker-agent, and read on openjd-rs: a fine-grained token with
+#                           Contents and Pull requests read/write, or a classic token with the repo scope.
+#   CI_TOKEN_AWS_DEADLINE   optional: a token for aws-deadline when CI_TOKEN does not cover that organization.
+# Variable: RELEASE_TRAIN_CONFIG (optional JSON, see config() in the script) points the
+# train at other owners and branches, for example a set of forks.
+#
+# Known trade-off: the openjd-model crate bump (cargo update, cargo-about, scripts/check_third_party_licenses.sh)
+# runs repository and crates.io code in this job, which holds the secrets. Those processes get an environment
+# without the tokens, but they share the runner. One job keeps the workflow simple; split the job if that
+# exposure is not acceptable.
+name: Release train
+run-name: Release train poll${{ inputs.dry_run && ' (dry run)' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Show what the train would do, without doing it"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-train
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Run the release train
+        env:
+          CI_TOKEN: ${{ secrets.CI_TOKEN }}
+          CI_TOKEN_AWS_DEADLINE: ${{ secrets.CI_TOKEN_AWS_DEADLINE || secrets.CI_TOKEN }}
+          RELEASE_TRAIN_CONFIG: ${{ vars.RELEASE_TRAIN_CONFIG }}
+          RT_DRY_RUN: ${{ inputs.dry_run }}
+        run: python .github/scripts/release_train.py
