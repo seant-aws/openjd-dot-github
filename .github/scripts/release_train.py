@@ -6,6 +6,9 @@
 # Every run reads the whole state from GitHub, PyPI and crates.io, so every step is idempotent and nothing is
 # stored between runs. A person merges every PR.
 #   edge     opens one bump PR per child, on a fresh release-train/bump-<hash> branch, once no parent is settling.
+#   merged   dispatches the child's own Release: Bump after its bump PR is merged.
+#   kickoff  in the 24 hours after the weekly epoch, dispatches Release: Bump of each repository with something
+#            releasable (semantic-release --print-tag), unless a parent or its own bump is still in flight.
 from __future__ import annotations
 
 import base64
@@ -24,15 +27,22 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+KICKOFF_WEEKDAY = 0  # Monday
+KICKOFF_HOUR_UTC = 15
+KICKOFF_TTL = timedelta(hours=24)
+WAIT_FOR_RUN_S = 60.0
+WAIT_POLL_S = 5.0
 CLOSED_PAGES = 5  # closed PRs are read newest update first, at most this many pages of 100
 
 BRANCH_PREFIX = "release-train/bump-"
 BUMP_WORKFLOW = "release_bump.yml"
 PUBLISH_WORKFLOW = "release_publish.yml"
+SELF_WORKFLOW = "release_train.yml"
+KICKOFF_TITLE = "Release train kickoff"
 TOKEN = "CI_TOKEN"
 TOKEN_AWS_DEADLINE = "CI_TOKEN_AWS_DEADLINE"
 CRATES = ("openjd-expr", "openjd-model", "openjd-sessions")
@@ -43,6 +53,12 @@ CARGO_ABOUT = "0.9.3"
 ORDER = ("rs", "model", "sessions", "cli", "wa")
 RELEASE_PR = re.compile(r"chore\(release\): (\d+\.\d+\.\d+)")
 VERSION_TAG = re.compile(r"\d+\.\d+\.\d+")
+PRINT_TAG = re.compile(r"v?\d{1,9}\.\d{1,9}\.\d{1,9}(?:-[0-9A-Za-z.-]{1,60})?")
+# The Release: Bump step that runs `semantic-release --strict version` (in the shared reusable bump workflow), and
+# what that command prints when it exits 2 because nothing is releasable.
+VERSION_STEP = "NextSemver"
+NO_RELEASE = re.compile(r"No release will be made, \S+ has already been released!")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
 Json = dict[str, Any]
 
 # -- config -----------------------------------------------------------------------------------------------------
@@ -134,6 +150,10 @@ def _flag(doc: Json, field: str, default: bool) -> bool:
 
 def parse_time(text: Any) -> datetime:
     return datetime.fromisoformat(str(text).replace("Z", "+00:00")).astimezone(UTC)
+
+
+def _iso(t: datetime) -> str:
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # -- HTTP: GitHub, crates.io, PyPI ------------------------------------------------------------------------------
@@ -338,6 +358,45 @@ def branch_name(targets: dict[str, str]) -> str:
     return BRANCH_PREFIX + hashlib.sha256(text.encode()).hexdigest()[:8]
 
 
+# -- poll helpers -----------------------------------------------------------------------------------------------
+
+
+def epoch(runs: list[Json], now: datetime, kickoff_now: bool) -> datetime:
+    """E: the latest weekly kickoff time, or the start of a later (non-dry) kickoff run; this run's own start when
+    it is a kickoff run."""
+    slot: datetime = (now - timedelta(days=(now.weekday() - KICKOFF_WEEKDAY) % 7)).replace(
+        hour=KICKOFF_HOUR_UTC, minute=0, second=0, microsecond=0
+    )
+    if slot > now:
+        slot -= timedelta(days=7)
+    starts: list[datetime] = [
+        parse_time(r["run_started_at"]) for r in runs if r.get("display_title") == KICKOFF_TITLE
+    ]
+    return max([slot, *[s for s in starts if s <= now], *([now] if kickoff_now else [])])
+
+
+def releasable(
+    code: int, out: str, err: str, exists: Callable[[str], bool], on_branch: Callable[[str], bool]
+) -> bool:
+    """`semantic-release version --print-tag`'s answer: releasable when the printed tag does not exist yet. A tag
+    that exists off this branch fails closed (releasing would reuse it, skipping could hide HEAD's changes).
+    """
+    if code != 0:
+        lines: list[str] = err.strip().splitlines()
+        raise RuntimeError(
+            f"semantic-release exited {code}: {lines[-1][:300] if lines else 'no output'}"
+        )
+    printed: list[str] = [line.strip() for line in out.splitlines() if line.strip()]
+    tag: str = printed[-1] if printed else ""
+    if not PRINT_TAG.fullmatch(tag):
+        raise RuntimeError(f"semantic-release printed no release tag ({tag[:80]!r})")
+    if exists(tag) and not on_branch(tag):
+        raise RuntimeError(
+            f"tag {tag} exists but is not on the release branch; resolve the tag by hand"
+        )
+    return not exists(tag)
+
+
 # -- tools run on a repository's code ---------------------------------------------------------------------------
 
 
@@ -365,6 +424,28 @@ def _clone(repo: Repo, into: Path, full_history: bool) -> Path:
     url: str = f"https://github.com/{repo.full}.git"
     _run(["git", "clone", "--quiet", *depth, "--branch", repo.branch, url, str(into)])
     return into
+
+
+def check_release(repo: Repo) -> bool:
+    """Whether the default branch holds a release by the repository's own semantic-release."""
+    with tempfile.TemporaryDirectory(prefix="release-train-") as tmp:
+        work: Path = _clone(repo, Path(tmp) / "repo", full_history=True)
+        venv: Path = Path(tmp) / "venv"
+        _run([sys.executable, "-m", "venv", str(venv)])
+        pip, release = str(venv / "bin" / "pip"), str(venv / "bin" / "semantic-release")
+        _run([pip, "install", "--quiet", "-r", str(work / "requirements-release.txt")])
+        proc = _run([release, "version", "--print-tag"], work, check=False)
+
+        def git(*args: str) -> bool:
+            return _run(["git", *args], work, check=False).returncode == 0
+
+        return releasable(
+            proc.returncode,
+            proc.stdout,
+            proc.stderr,
+            lambda t: git("rev-parse", "--quiet", "--verify", f"refs/tags/{t}^{{commit}}"),
+            lambda t: git("merge-base", "--is-ancestor", f"refs/tags/{t}", "HEAD"),
+        )
 
 
 def rust_bump(repo: Repo, crates: dict[str, str]) -> dict[str, str]:
@@ -412,17 +493,30 @@ class State:
     busy: bool = False  # this run dispatched Release: Bump or opened a train PR
 
 
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
 @dataclass
 class Train:
     cfg: Config
     api: Callable[[str], Api]  # the GitHub API with the token in this environment variable
     registry: Registry
     dry: bool = False
+    own_repo: str = ""  # this workflow's repository and run
+    run_id: int = 0
+    kickoff_now: bool = False
+    now: Callable[[], datetime] = _now
+    sleep: Callable[[float], None] = time.sleep
+    check: Callable[[Repo], bool] = check_release
     bump_rust: Callable[[Repo, dict[str, str]], dict[str, str]] = rust_bump
+    T: datetime = field(default_factory=_now)
+    E: datetime = field(default_factory=_now)
     log: list[str] = field(default_factory=list)
     _st: dict[str, State] = field(default_factory=dict)
     _targets: dict[str, dict[str, str] | None] = field(default_factory=dict)
     _user: dict[str, Json] = field(default_factory=dict)
+    _noop: dict[tuple[str, int], bool] = field(default_factory=dict)
 
     # -- reads --
 
@@ -572,6 +666,50 @@ class Train:
                     return True
         return False
 
+    def noop_bump(self, key: str, run: Json) -> bool:
+        """Whether a completed Release: Bump run released nothing: it succeeded without opening a release PR, or
+        `semantic-release --strict version` failed it with "No release will be made" (exit 2). Any other end, or
+        a log that cannot be read, is not a no-op."""
+        cache: tuple[str, int] = (key, int(run["id"]))
+        if cache not in self._noop:
+            st: State = self.st(key)
+            if run.get("conclusion") == "success":
+                self._noop[cache] = not any(
+                    self.is_release_pr(key, p)
+                    and parse_time(p["created_at"]) >= parse_time(run["created_at"])
+                    for p in st.open_prs + st.closed_prs
+                )
+            else:
+                self._noop[cache] = run.get("conclusion") == "failure" and self._no_release(
+                    key, int(run["id"])
+                )
+        return self._noop[cache]
+
+    def _no_release(self, key: str, run_id: int) -> bool:
+        try:
+            jobs: list[Json] = self.get(
+                key, f"/actions/runs/{run_id}/jobs?filter=latest&per_page=100"
+            )["jobs"]
+            failed: list[Json] = [
+                j for j in jobs if j.get("conclusion") not in ("success", "skipped")
+            ]
+            for job in failed:
+                steps: list[Any] = [
+                    s.get("name")
+                    for s in job.get("steps") or []
+                    if s.get("conclusion") == "failure"
+                ]
+                if len(steps) != 1 or steps[0] != VERSION_STEP:
+                    return False
+                if not NO_RELEASE.search(
+                    ANSI.sub("", str(self.get(key, f"/actions/jobs/{job['id']}/logs")))
+                ):
+                    return False
+            return bool(failed)
+        except ApiError as e:
+            self.say(f"{key}: cannot read Release: Bump run {run_id} ({e}); treated as not a no-op")
+            return False
+
     def settling(self, key: str) -> bool:
         if key == "rs":
             return False  # crates are read from crates.io; its always-open release-plz PR holds nothing
@@ -584,7 +722,19 @@ class Train:
             return True
         if (m := self.newest_merged_train_pr(key)) is None:
             return False
-        return not self.released_after(key, m)
+        return not self.released_after(key, m) and not self.noop_bump_after(key, m)
+
+    def noop_bump_after(self, key: str, merged: Json) -> bool:
+        """A completed Release: Bump run after `merged` was merged released nothing (see noop_bump)."""
+        return any(
+            parse_time(r["created_at"]) > parse_time(merged["merged_at"])
+            and r.get("status") == "completed"
+            and self.noop_bump(key, r)
+            for r in self.st(key).bump_runs
+        )
+
+    def ancestors(self, key: str) -> set[str]:
+        return {a for p in self.repo(key).parents for a in {p} | self.ancestors(p)}
 
     def user(self, key: str) -> Json:
         """The token's user (read once per token)."""
@@ -661,7 +811,7 @@ class Train:
         body += "\n".join(f"- `{n}`: `{current.get(n, '')}` -> `{v}`" for n, v in changed.items())
         if key == "wa":
             body += "\n\nThe comment above the openjd-sessions pin is not updated by the train."
-        body += "\n\nMerge with this title as the squash subject."
+        body += "\n\nMerge with this title as the squash subject; the train then runs this repository's Release: Bump."
         if self.dry:
             paths: str = ", ".join(sorted(files))
             self.say(f"{key}: dry run, would open {branch} from {r.branch}: {title} ({paths})")
@@ -690,6 +840,28 @@ class Train:
         self.st(key).open_prs.append(pr)  # so the rest of this run sees its branch in use
         self.st(key).busy = True
         return pr
+
+    def dispatch(self, key: str) -> None:
+        before: set[int] = {int(x["id"]) for x in self.st(key).bump_runs}
+        branch: str = self.repo(key).branch
+        path: str = f"/actions/workflows/{BUMP_WORKFLOW}/dispatches"
+        self.write(key, f"dispatch Release: Bump on {branch}", "POST", path, {"ref": branch})
+        self.st(key).busy = True
+        if not self.dry:
+            self.wait_for_run(key, before)
+
+    def wait_for_run(self, key: str, before: set[int]) -> bool:
+        """Poll the run list until the dispatched run shows up (up to 60 s), so the next run sees it."""
+        waited: float = 0.0
+        while True:
+            runs: Json = self.get(key, f"/actions/workflows/{BUMP_WORKFLOW}/runs?per_page=10")
+            if any(int(x["id"]) not in before for x in runs["workflow_runs"]):
+                return True
+            if waited >= WAIT_FOR_RUN_S:
+                self.say(f"{key}: the dispatched Release: Bump run did not show up within 60 s")
+                return False
+            self.sleep(WAIT_POLL_S)
+            waited += WAIT_POLL_S
 
     # -- the steps --
 
@@ -738,19 +910,54 @@ class Train:
 
     def release_merged(self, key: str) -> str:
         """After a train PR is merged: delete its branch (the repository may not delete head branches on merge)
-        unless an open PR uses it."""
+        unless an open PR uses it, then dispatch Release: Bump once."""
         if (m := self.newest_merged_train_pr(key)) is None:
             return ""
         st, branch = self.st(key), str(m["head"]["ref"])
         if all(p["head"]["ref"] != branch for p in st.open_prs) and self.branch_exists(key, branch):
             self.delete_branch(key, branch)
-        return ""
+        if self.release_pr_open(key) or st.busy or self.released_after(key, m):
+            return ""
+        if any(parse_time(x["created_at"]) > parse_time(m["merged_at"]) for x in st.bump_runs):
+            return ""
+        self.dispatch(key)
+        return f"dispatched Release: Bump for merged #{m['number']}"
+
+    def kickoff(self, key: str) -> str:
+        st: State = self.st(key)
+        if key == "rs":
+            return ""
+        if (
+            self.T > self.E + KICKOFF_TTL
+            or st.busy
+            or any(parse_time(x["published_at"]) >= self.E for x in st.releases)
+            or any(parse_time(x["created_at"]) >= self.E for x in st.bump_runs)
+        ):
+            return ""
+        waiting: list[str] = sorted(a for a in self.ancestors(key) - {"rs"} if self.settling(a))
+        own: bool = bool(self.repo(key).parents) and (
+            self.targets(key) is not None or self.open_train_pr(key) is not None
+        )
+        if waiting or own:
+            return f"kickoff held ({', '.join(waiting) or 'own bump pending'})"
+        if not self.check(self.repo(key)):
+            return "kickoff: nothing releasable"
+        self.dispatch(key)
+        return "kickoff dispatched Release: Bump"
 
     # -- one run --
 
+    def own_runs(self, query: str) -> list[Json]:
+        path: str = f"/repos/{self.own_repo}/actions/workflows/{SELF_WORKFLOW}/runs?{query}"
+        return list(self.api("GITHUB_TOKEN")("GET", path)["workflow_runs"])
+
     def run(self) -> int:
         """One pass down the chain."""
-        self.say(f"Release train{', dry run' if self.dry else ''}")
+        runs: list[Json] = self.own_runs("per_page=100")
+        own: list[Json] = [r for r in runs if int(r["id"]) == self.run_id]
+        self.T = parse_time(own[0]["run_started_at"]) if own else self.now()
+        self.E = epoch(runs, self.T, self.kickoff_now)
+        self.say(f"Epoch {_iso(self.E)}{', dry run' if self.dry else ''}")
         for key in ORDER:
             self.act(key)
         return 0
@@ -759,6 +966,7 @@ class Train:
         steps: list[str] = (
             [self.edge(key), self.release_merged(key)] if self.repo(key).parents else []
         )
+        steps.append(self.kickoff(key))
         self.say(f"{key}: {'; '.join(s for s in steps if s) or 'nothing to do'}")
 
 
@@ -783,6 +991,8 @@ def main(argv: list[str]) -> int:
 
     dry: bool = env.get("RT_DRY_RUN") == "true"
     train: Train = Train(config(env.get("RELEASE_TRAIN_CONFIG", "")), api, Registry(), dry)
+    train.own_repo, train.run_id = env["GITHUB_REPOSITORY"], int(env["GITHUB_RUN_ID"])
+    train.kickoff_now = env.get("RT_KICKOFF") == "true"
     try:
         return train.run()
     finally:

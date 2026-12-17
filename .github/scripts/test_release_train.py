@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import urllib.error
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -150,7 +151,18 @@ class Hub:
                 "logs": {},
             }
         self.data[SESSIONS]["files"][("0.15.0", "pyproject.toml")] = SESSIONS_PY
+        self.own_runs: list[dict[str, Any]] = [
+            {
+                **run(100, T, status="in_progress", conclusion="", name="x"),
+                "display_title": "Release train poll",
+            },
+            {**run(99, T - timedelta(minutes=10)), "display_title": "Release train poll"},
+        ]
         self.writes: list[tuple[str, str, Any]] = []
+        self.run_appears_after: int | None = (
+            0  # polls after a dispatch until its run shows up; None: never
+        )
+        self._polls: int = 0
         self.fail: dict[str, int] = {}  # path regex -> HTTP status raised for a GET
         self.user_reads: int = 0
 
@@ -172,6 +184,8 @@ class Hub:
         m = re.fullmatch(r"/repos/([^/]+/[^/]+)(/.*)", path)
         assert m, path
         full, rest = m.group(1), m.group(2)
+        if full == OWN and rest.startswith(f"/actions/workflows/{rt.SELF_WORKFLOW}/runs"):
+            return {"workflow_runs": self.own_runs}
         d: dict[str, Any] = self.data[full]
         if rest.startswith("/releases"):
             return d["releases"]
@@ -195,6 +209,10 @@ class Hub:
                 raise rt.ApiError(404, "no log")
             return d["logs"][int(c.group(1))]
         if (w := re.fullmatch(r"/actions/workflows/([^/]+)/runs.*", rest)) and method == "GET":
+            if w.group(1) == rt.BUMP_WORKFLOW and "per_page=10" in rest:
+                self._polls += 1
+                if self.run_appears_after is not None and self._polls > self.run_appears_after:
+                    return {"workflow_runs": d["runs"].get(w.group(1), []) + [run(5000, T)]}
             return {"workflow_runs": d["runs"].get(w.group(1), [])}
         if c := re.fullmatch(r"/contents/(.+)\?ref=(.+)", rest):
             key = (c.group(2), c.group(1))
@@ -256,7 +274,10 @@ def make(
     reg: Reg | None = None,
     *,
     dry: bool = False,
+    kickoff: bool = False,
+    check: Callable[[rt.Repo], bool] = lambda r: False,
     cfg: rt.Config | None = None,
+    sleeps: list[float] | None = None,
 ) -> rt.Train:
     def rust(r: rt.Repo, c: dict[str, str]) -> dict[str, str]:
         return {f: f"{f} {c}" for f in rt.RUST_FILES}
@@ -266,8 +287,22 @@ def make(
         hub.api,
         reg or Reg(),
         dry=dry,
+        own_repo=OWN,
+        run_id=100,
+        kickoff_now=kickoff,
+        now=lambda: T,
+        sleep=(sleeps if sleeps is not None else []).append,
+        check=check,
         bump_rust=rust,
     )
+
+
+def recorder(seen: list[str], answer: bool) -> Callable[[rt.Repo], bool]:
+    def check(r: rt.Repo) -> bool:
+        seen.append(r.key)
+        return answer
+
+    return check
 
 
 # -- pins -------------------------------------------------------------------------------------------------------
@@ -384,6 +419,39 @@ def test_branch_name_is_a_hash_of_the_sorted_targets() -> None:
     assert rt.branch_name({"openjd-model": ">= 0.17,< 0.18"}) != rt.branch_name(
         {"openjd-model": ">= 0.16,< 0.17"}
     )
+
+
+# -- epoch, release check ---------------------------------------------------------------------------------------
+
+
+def _own(
+    rid: int, start: datetime, conclusion: str = "success", title: str = "Release train poll"
+) -> dict[str, Any]:
+    return {
+        "id": rid,
+        "run_started_at": iso(start),
+        "conclusion": conclusion,
+        "display_title": title,
+    }
+
+
+def test_epoch_is_monday_1500_or_a_later_kickoff_run_but_not_a_dry_one() -> None:
+    monday = datetime(2026, 12, 14, 15, 0, tzinfo=UTC)
+    assert rt.epoch([], T, False) == monday
+    kick = T - timedelta(hours=2)
+    assert rt.epoch([_own(1, kick, title="Release train kickoff")], T, False) == kick
+    assert rt.epoch([_own(1, kick, title="Release train kickoff (dry run)")], T, False) == monday
+    assert rt.epoch([], T, True) == T
+    assert rt.epoch([], monday - timedelta(minutes=1), False) == monday - timedelta(days=7)
+
+
+def test_releasable_by_print_tag() -> None:
+    assert rt.releasable(0, "0.16.0\n", "", lambda t: False, lambda t: True) is True
+    assert rt.releasable(0, "0.15.0\n", "", lambda t: True, lambda t: True) is False
+    with pytest.raises(RuntimeError, match="not on the release branch"):
+        rt.releasable(0, "0.15.0\n", "", lambda t: True, lambda t: False)
+    with pytest.raises(RuntimeError, match="exited 2"):
+        rt.releasable(2, "", "boom", lambda t: True, lambda t: True)
 
 
 def test_a_quiet_run_writes_nothing() -> None:
@@ -567,7 +635,7 @@ def test_model_edge_bumps_the_crates_with_the_lock_and_license_files() -> None:
     assert paths == sorted(rt.RUST_FILES)
 
 
-# -- settling, merged bump PRs --------------------------------------------------------------------------------------------
+# -- settling, merged bump PRs, kickoff --------------------------------------------------------------------------------------
 
 
 def _merged_model_pr(hub: Hub, merged: datetime = T - timedelta(hours=2)) -> None:
@@ -581,6 +649,33 @@ def _merged_model_pr(hub: Hub, merged: datetime = T - timedelta(hours=2)) -> Non
             state="closed",
         )
     )
+
+
+def test_a_merged_bump_pr_dispatches_release_bump_once_and_children_wait() -> None:
+    hub = Hub()
+    _merged_model_pr(hub)
+    _model_0_16(hub, T - timedelta(days=3))  # older than the merge: not its release
+    sleeps: list[float] = []
+    train = make(hub, sleeps=sleeps)
+    train.run()
+    assert hub.wrote("POST", f"{MODEL}/actions/workflows/release_bump.yml/dispatches") == [
+        {"ref": "mainline"}
+    ]
+    assert hub.wrote("POST", f"{SESSIONS}/pulls") == []
+
+
+def test_a_merged_bump_pr_behind_many_newer_closed_prs_is_still_found() -> None:
+    hub = Hub()
+    _merged_model_pr(hub)
+    for n in range(300, 460):  # dependabot churn updated after the merge
+        p = pr(n, f"dependabot/{n}", MODEL, T - timedelta(hours=1), state="closed")
+        p["updated_at"] = iso(T - timedelta(minutes=30))
+        hub.repo(MODEL)["pulls"].append(p)
+    train = make(hub)
+    train.run()
+    assert hub.wrote("POST", f"{MODEL}/actions/workflows/release_bump.yml/dispatches") == [
+        {"ref": "mainline"}
+    ]
 
 
 def test_a_merged_unreleased_bump_pr_behind_many_closed_prs_holds_the_children() -> None:
@@ -630,7 +725,167 @@ def test_http_follows_a_redirect_without_the_token_on_another_host() -> None:
     ]
 
 
+def test_no_second_dispatch_when_a_bump_ran_after_the_merge() -> None:
+    hub = Hub()
+    _merged_model_pr(hub)
+    hub.repo(MODEL)["runs"][rt.BUMP_WORKFLOW] = [
+        run(51, T - timedelta(hours=1), status="in_progress")
+    ]
+    train = make(hub)
+    train.run()
+    assert hub.wrote("POST", "/dispatches") == []
+
+
+NO_RELEASE_LOG: str = (
+    "2026-12-16T01:21:33.1397638Z            INFO     No release will be made     algorithm.py:392\n"
+    "2026-12-16T01:21:33.1418214Z No release will be made, 0.15.0 has already been released!\n"
+    "2026-12-16T01:21:33.2056740Z ##[error]Process completed with exit code 2.\n"
+)
+
+
+def _failed_bump(
+    hub: Hub,
+    conclusion: str = "failure",
+    step: str = "NextSemver",
+    log: str | None = NO_RELEASE_LOG,
+) -> None:
+    """model's Release: Bump after the merged bump PR, finished in this run's window (run ids from 1000 are
+    the repository's own, not the train's)."""
+    hub.repo(MODEL)["runs"][rt.BUMP_WORKFLOW] = [
+        run(5100, T - timedelta(minutes=6), conclusion=conclusion)
+    ]
+    steps: list[dict[str, Any]] = [
+        {"name": "Set up job", "conclusion": "success"},
+        {"name": step, "conclusion": "failure"},
+    ]
+    hub.repo(MODEL)["jobs"][5100] = [{"id": 510, "conclusion": "failure", "steps": steps}]
+    if log is not None:
+        hub.repo(MODEL)["logs"][510] = log
+
+
+@pytest.mark.parametrize("step", ["NextSemver"])
+def test_a_bump_that_released_nothing_settles_the_parent(step: str) -> None:
+    hub = Hub()
+    _merged_model_pr(hub)
+    _failed_bump(hub, step=step)
+    _model_0_16(hub)
+    train = make(hub)
+    train.run()
+    assert [p["title"] for p in hub.wrote("POST", f"{SESSIONS}/pulls")] == [
+        "feat!: Require openjd-model 0.16"
+    ]
+
+
+@pytest.mark.parametrize(
+    "conclusion, step, log",
+    [
+        pytest.param("failure", "NextSemver", "error: push rejected\n", id="other-error"),
+        pytest.param("failure", "PushPR", NO_RELEASE_LOG, id="other-step"),
+        pytest.param("failure", "NextSemver", None, id="log-unreadable"),
+        pytest.param("cancelled", "NextSemver", NO_RELEASE_LOG, id="cancelled"),
+    ],
+)
+def test_a_bump_that_failed_otherwise_holds_the_children(
+    conclusion: str, step: str, log: str | None
+) -> None:
+    hub = Hub()
+    _merged_model_pr(hub)
+    _failed_bump(hub, conclusion, step, log)
+    _model_0_16(hub)
+    train = make(hub)
+    train.run()
+    assert hub.wrote("POST", f"{SESSIONS}/pulls") == []
+    assert any("sessions: waiting for model" in line for line in train.log)
+
+
+def test_a_release_after_the_merge_settles_the_parent() -> None:
+    hub = Hub()
+    _merged_model_pr(hub)
+    hub.repo(MODEL)["releases"].append(release("0.16.0", T - timedelta(hours=1)))
+    hub.repo(MODEL)["compare"][("m9", "0.16.0")] = "ahead"
+    train = make(hub)
+    train.run()
+    assert hub.wrote("POST", "/dispatches") == []
+    assert len(hub.wrote("POST", f"{SESSIONS}/pulls")) == 1
+
+
+def test_kickoff_dispatches_a_releasable_repo_and_waits_for_its_run() -> None:
+    hub = Hub()
+    hub.run_appears_after = 2
+    sleeps: list[float] = []
+    train = make(hub, kickoff=True, check=lambda r: r.key == "sessions", sleeps=sleeps)
+    train.run()
+    assert [p for m, p, _ in hub.writes] == [
+        f"/repos/{SESSIONS}/actions/workflows/release_bump.yml/dispatches"
+    ]
+    assert sleeps == [5.0, 5.0]
+    assert any(
+        line.startswith("cli:") and line.endswith("kickoff held (sessions)") for line in train.log
+    )
+
+
+def test_wait_for_run_gives_up_after_60_seconds() -> None:
+    hub = Hub()
+    hub.run_appears_after = None
+    sleeps: list[float] = []
+    train = make(hub, kickoff=True, check=lambda r: r.key == "wa", sleeps=sleeps)
+    train.run()
+    assert sum(sleeps) == 60.0 and len(hub.wrote("POST", "/dispatches")) == 1
+
+
+def test_kickoff_is_held_while_the_repos_own_bump_pr_is_open() -> None:
+    hub = Hub()
+    _open_train_pr(hub, MODEL)
+    hub.repo(MODEL)["commits"][7] = [{"author": {"login": "a-person"}}]  # kept open
+    checked: list[str] = []
+    train = make(hub, kickoff=True, check=recorder(checked, True))
+    train.run()
+    assert hub.wrote("POST", "/dispatches") == []
+    assert any(
+        line.startswith("model:") and line.endswith("kickoff held (own bump pending)")
+        for line in train.log
+    )
+    assert checked == []  # sessions, cli and WA are held by model
+
+
+def test_kickoff_is_held_while_the_repos_own_targets_are_pending() -> None:
+    hub, reg = Hub(), Reg()
+    reg.crates["openjd-model"] = "0.18.1"
+
+    train = make(hub, reg, kickoff=True, check=lambda r: True, dry=True)
+    train.run()
+    assert any(
+        line.startswith("model:") and "kickoff held (own bump pending)" in line
+        for line in train.log
+    )
+    assert not any("would dispatch" in line for line in train.log)
+
+
+def test_kickoff_is_discharged_by_a_bump_run_since_the_epoch() -> None:
+    hub = Hub()
+    hub.repo(WA)["runs"][rt.BUMP_WORKFLOW] = [run(61, T)]  # created at the epoch (this kickoff run)
+    checked: list[str] = []
+    train = make(hub, kickoff=True, check=recorder(checked, False))
+    train.run()
+    assert "wa" not in checked and {"model", "sessions", "cli"} <= set(checked)
+
+
+def test_kickoff_expires_a_day_after_the_epoch() -> None:
+    hub = Hub()
+    checked: list[str] = []
+    train = make(hub, check=recorder(checked, True))
+    train.run()
+    assert checked == [] and hub.writes == []
+
+
 # -- dry run, config ---------------------------------------------------------------------------------------------
+
+
+def test_an_error_reading_the_trains_own_runs_fails_the_run() -> None:
+    hub = Hub()
+    hub.fail[rf"^/repos/{OWN}/actions/workflows/{rt.SELF_WORKFLOW}/runs"] = 502
+    with pytest.raises(rt.ApiError):
+        make(hub).run()
 
 
 def test_a_dry_run_writes_nothing() -> None:
