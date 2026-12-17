@@ -158,13 +158,16 @@ class Hub:
             },
             {**run(99, T - timedelta(minutes=10)), "display_title": "Release train poll"},
         ]
+        self.annotations: dict[int, list[dict[str, Any]]] = {}
         self.writes: list[tuple[str, str, Any]] = []
         self.run_appears_after: int | None = (
             0  # polls after a dispatch until its run shows up; None: never
         )
         self._polls: int = 0
         self.fail: dict[str, int] = {}  # path regex -> HTTP status raised for a GET
+        self.fail_writes: dict[str, int] = {}  # path regex -> HTTP status raised for a write
         self.user_reads: int = 0
+        self.enabled: list[str] = []  # the tokens that re-enabled the train's own workflow
 
     def repo(self, full: str) -> dict[str, Any]:
         return self.data[full]
@@ -173,9 +176,12 @@ class Hub:
         return lambda method, path, body=None: self.request(method, path, body, token)
 
     def request(self, method: str, path: str, body: Any = None, token: str = rt.TOKEN) -> Any:
-        for pattern, status in self.fail.items():
-            if method == "GET" and re.search(pattern, path):
-                raise rt.ApiError(status, f"GET {path}: HTTP {status}")
+        for pattern, status in (self.fail if method == "GET" else self.fail_writes).items():
+            if re.search(pattern, path):
+                raise rt.ApiError(status, f"{method} {path}: HTTP {status}")
+        if path == f"/repos/{OWN}/actions/workflows/{rt.SELF_WORKFLOW}/enable" and method == "PUT":
+            self.enabled.append(token)
+            return None
         if method != "GET":
             self.writes.append((method, path, body))
         if path == "/user":
@@ -186,6 +192,14 @@ class Hub:
         full, rest = m.group(1), m.group(2)
         if full == OWN and rest.startswith(f"/actions/workflows/{rt.SELF_WORKFLOW}/runs"):
             return {"workflow_runs": self.own_runs}
+        if (
+            full == OWN
+            and (j := re.fullmatch(r"/actions/runs/(\d+)/jobs.*", rest))
+            and int(j.group(1)) < 1000
+        ):
+            return {"jobs": [{"id": int(j.group(1)) * 10}]}
+        if full == OWN and (a := re.fullmatch(r"/check-runs/(\d+)/annotations.*", rest)):
+            return self.annotations.get(int(a.group(1)) // 10, [])
         d: dict[str, Any] = self.data[full]
         if rest.startswith("/releases"):
             return d["releases"]
@@ -1102,6 +1116,119 @@ def test_rs_release_plz_pr_is_reminded_at_the_epoch() -> None:
 # -- errors, dry run, Slack ---------------------------------------------------------------------------------------
 
 
+def test_a_repo_error_is_annotated_other_repos_progress_and_slack_hears_once(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hub, reg = Hub(), Reg()
+    reg.crates["openjd-expr"] = "0.18.2"
+    hub.fail[rf"{WA}/contents"] = 401
+    train = make(hub, reg)
+    assert train.run() == 0
+    assert (
+        f"::warning title=release-train-error::wa: ApiError: GET /repos/{WA}"
+        in capsys.readouterr().out
+    )
+    assert len(hub.wrote("POST", f"{MODEL}/pulls")) == 1
+    assert events(train) == [("workflow_error", WA)]
+
+
+def test_a_repo_already_failing_in_the_previous_run_is_not_reposted() -> None:
+    hub = Hub()
+    hub.fail[rf"{WA}/contents"] = 401
+    hub.annotations[99] = [{"title": "release-train-error", "message": "wa: ApiError: old"}]
+    train = make(hub)
+    assert train.run() == 0
+    assert events(train) == []
+
+
+def test_a_repo_whose_every_read_fails_is_annotated_and_the_others_progress(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hub, reg = Hub(), Reg()
+    reg.crates["openjd-expr"] = "0.18.2"
+    hub.repo(SESSIONS)["releases"].append(release("0.15.1", T - timedelta(minutes=5)))
+    hub.repo(SESSIONS)["files"][("0.15.1", "pyproject.toml")] = SESSIONS_PY
+    hub.fail[rf"^/repos/{CLI}/"] = 401  # an expired token for one repository
+    train = make(hub, reg)
+    assert train.run() == 0
+    assert (
+        "::warning title=release-train-error::cli: events owed since 2026-12-16T02:57:00Z; ApiError: GET /repos/"
+        in capsys.readouterr().out
+    )
+    assert len(hub.wrote("POST", f"{MODEL}/pulls")) == 1
+    assert events(train) == [("released", SESSIONS), ("workflow_error", CLI)]
+    hub.annotations[99] = [{"title": "release-train-error", "message": "cli: ApiError: old"}]
+    hub.writes.clear()
+    again = make(hub, reg)
+    assert again.run() == 0
+    assert ("workflow_error", CLI) not in events(again)
+
+
+def test_a_repo_whose_reads_fail_owes_its_events_from_the_window_start(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hub = Hub()
+    hub.fail[rf"^/repos/{WA}/"] = 401
+    assert make(hub).run() == 0
+    out: str = capsys.readouterr().out
+    assert (
+        f"::warning title=release-train-error::wa: events owed since {iso(T - timedelta(minutes=10))}; "
+        f"ApiError: GET /repos/{WA}" in out
+    )
+
+
+def test_a_repo_still_failing_keeps_the_oldest_owed_start(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hub = Hub()
+    hub.fail[rf"^/repos/{WA}/"] = 401
+    owed: str = iso(T - timedelta(hours=2))
+    hub.annotations[99] = [
+        {"title": "release-train-error", "message": f"wa: events owed since {owed}; ApiError: old"}
+    ]
+    train = make(hub)
+    assert train.run() == 0
+    assert f"::warning title=release-train-error::wa: events owed since {owed}; " in (
+        capsys.readouterr().out
+    )
+    assert events(train) == []
+
+
+def test_a_recovered_repo_posts_what_it_missed_while_failing_and_only_that() -> None:
+    hub = Hub()
+    hub.repo(WA)["releases"].append(release("0.15.1", T - timedelta(minutes=30)))
+    hub.repo(CLI)["releases"].append(release("0.14.1", T - timedelta(minutes=30)))
+    owed: str = iso(T - timedelta(minutes=40))
+    hub.annotations[99] = [
+        {"title": "release-train-error", "message": f"wa: events owed since {owed}; ApiError: old"}
+    ]
+    train = make(hub)
+    assert train.run() == 0
+    assert events(train) == [("released", WA)]
+
+
+def test_a_recovered_repo_owes_at_most_one_day() -> None:
+    hub = Hub()
+    hub.repo(WA)["releases"].append(release("0.15.1", T - timedelta(hours=25)))
+    owed: str = iso(T - timedelta(hours=30))
+    hub.annotations[99] = [
+        {"title": "release-train-error", "message": f"wa: events owed since {owed}; ApiError: old"}
+    ]
+    train = make(hub)
+    assert train.run() == 0
+    assert events(train) == []
+
+
+def test_an_action_error_owes_no_events(capsys: pytest.CaptureFixture[str]) -> None:
+    hub, reg = Hub(), Reg()
+    reg.crates["openjd-expr"] = "0.18.2"
+    hub.fail_writes[rf"{MODEL}/git/refs"] = 403
+    assert make(hub, reg).run() == 0
+    out: str = capsys.readouterr().out
+    assert "::warning title=release-train-error::model: ApiError" in out
+    assert "owed" not in out
+
+
 def test_an_error_reading_the_trains_own_runs_fails_the_run() -> None:
     hub = Hub()
     hub.fail[rf"^/repos/{OWN}/actions/workflows/{rt.SELF_WORKFLOW}/runs"] = 502
@@ -1172,6 +1299,16 @@ def test_slack_does_not_repeat_an_action_post_after_a_5xx() -> None:
     }
 
 
+def test_a_disabled_run_skips_the_job_so_it_never_starts_the_next_window() -> None:
+    # A disabled run that concluded success would become S, and events seen while the train was disabled would never
+    # be posted. With the job gated, the run concludes skipped, which window() does not count.
+    workflow: str = (Path(__file__).parents[1] / "workflows" / "release_train.yml").read_text()
+    job: str = workflow.split("\n  train:\n", 1)[1].split("\n    steps:", 1)[0]
+    assert "    if: vars.RELEASE_TRAIN_ENABLED == 'true' || inputs.dry_run\n" in job + "\n"
+    runs = [_own(1, T - timedelta(minutes=30)), _own(2, T - timedelta(minutes=10), "skipped")]
+    assert rt.window(runs, 9, T) == (T - timedelta(minutes=30), 1)
+
+
 def test_a_crash_is_posted_when_the_previous_run_that_ran_succeeded() -> None:
     ok, skipped, failed = (
         _own(3, T - timedelta(minutes=10)),
@@ -1222,7 +1359,7 @@ def test_a_new_bump_pr_on_the_branch_name_of_an_earlier_merged_pr_keeps_its_bran
     assert branch in hub.repo(MODEL)["refs"]
 
 
-# -- config, tokens -------------------------------------------------------------------------------------------
+# -- config, tokens, keepalive ----------------------------------------------------------------------------------
 
 
 def test_an_unknown_config_key_is_refused() -> None:
@@ -1304,3 +1441,40 @@ def test_the_workflow_passes_ci_token_for_both_organizations() -> None:
         "cli": "CI_TOKEN",
         "wa": "CI_TOKEN_AWS_DEADLINE",
     }
+
+
+def _epoch_poll(hub: Hub) -> None:
+    """The scheduled poll whose window holds Monday 15:00 UTC (the weekly kickoff)."""
+    monday = datetime(2026, 12, 14, 15, 0, tzinfo=UTC)
+    hub.own_runs[0]["run_started_at"] = iso(monday + timedelta(minutes=7))
+    hub.own_runs[1]["run_started_at"] = iso(monday - timedelta(minutes=3))
+
+
+def test_the_weekly_kickoff_run_reenables_its_own_workflow_with_ci_token() -> None:
+    hub = Hub()
+    _epoch_poll(hub)
+    make(hub).run()
+    assert hub.enabled == [rt.TOKEN]
+
+
+def test_a_dispatched_kickoff_run_reenables_its_own_workflow_too() -> None:
+    hub = Hub()
+    make(hub, kickoff=True).run()
+    assert hub.enabled == [rt.TOKEN]
+
+
+def test_an_ordinary_poll_does_not_reenable_the_workflow() -> None:
+    hub = Hub()
+    make(hub).run()
+    assert hub.enabled == []
+
+
+def test_a_token_that_cannot_reenable_the_workflow_warns_and_posts_nothing(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hub = Hub()
+    hub.fail_writes[r"/enable$"] = 403
+    train = make(hub, kickoff=True)
+    assert train.run() == 0
+    assert "::warning title=release-train-keepalive::cannot re-enable" in capsys.readouterr().out
+    assert events(train) == [("kickoff_idle", OWN)]

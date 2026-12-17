@@ -11,6 +11,8 @@
 #   merged   dispatches the child's own Release: Bump after its bump PR is merged.
 #   kickoff  in the 24 hours after the weekly epoch, dispatches Release: Bump of each repository with something
 #            releasable (semantic-release --print-tag), unless a parent or its own bump is still in flight.
+# A per-repository error never stops the others: it becomes a run annotation, and a Slack post only when that
+# repository was not already failing in the previous run.
 from __future__ import annotations
 
 import base64
@@ -49,6 +51,8 @@ PUBLISH_WORKFLOW = "release_publish.yml"
 SELF_WORKFLOW = "release_train.yml"
 DRY_SUFFIX = "(dry run)"
 KICKOFF_TITLE = "Release train kickoff"
+ERROR_TITLE = "release-train-error"
+OWED = re.compile(r"events owed since (\S+Z); ")
 TOKEN = "CI_TOKEN"
 TOKEN_AWS_DEADLINE = "CI_TOKEN_AWS_DEADLINE"
 CRATES = ("openjd-expr", "openjd-model", "openjd-sessions")
@@ -1205,6 +1209,48 @@ class Train:
             for p in s.open_prs + s.closed_prs
         )
 
+    # -- errors --
+
+    def prev_errors(self, s_run: int | None) -> dict[str, datetime | None]:
+        """The repositories the S run annotated as failing, each with the start of the window whose events it
+        still owes (None when only its actions failed, so its events were posted)."""
+        if s_run is None:
+            return {}
+        own, base = self.api("GITHUB_TOKEN"), f"/repos/{self.own_repo}"
+        out: dict[str, datetime | None] = {}
+        for job in own("GET", f"{base}/actions/runs/{s_run}/jobs?per_page=100")["jobs"]:
+            for note in own("GET", f"{base}/check-runs/{job['id']}/annotations?per_page=100"):
+                if note.get("title") == ERROR_TITLE:
+                    key, _, rest = str(note.get("message", "")).partition(": ")
+                    owed: re.Match[str] | None = OWED.match(rest)
+                    out[key] = parse_time(owed.group(1)) if owed else None
+        return out
+
+    def error(
+        self, errors: dict[str, str], key: str, e: Exception, owed: datetime | None = None
+    ) -> None:
+        """Annotate the run with `key`'s error; the annotation is how the next run knows it was failing and, when
+        its events could not be read, from when the next run must post them."""
+        errors[key] = f"{type(e).__name__}: {e}".replace("\n", " ")[:500]
+        since: str = "" if owed is None else f"events owed since {_iso(owed)}; "
+        print(f"::warning title={ERROR_TITLE}::{key}: {since}{errors[key]}")
+        self.log.append(f"{key}: ERROR {since}{errors[key]}")
+
+    def keepalive(self) -> None:
+        """Re-enable this workflow (a no-op while it is enabled): GitHub disables a scheduled workflow after 60 days
+        without repository activity. A token that may not do it gets a warning, never a Slack post.
+        """
+        if self.dry:
+            return self.say(f"dry run, would re-enable {SELF_WORKFLOW}")
+        try:
+            self.api(TOKEN)(
+                "PUT", f"/repos/{self.own_repo}/actions/workflows/{SELF_WORKFLOW}/enable"
+            )
+            self.say(f"re-enabled {SELF_WORKFLOW} (keepalive)")
+        except (ApiError, RuntimeError) as e:
+            print(f"::warning title=release-train-keepalive::cannot re-enable {SELF_WORKFLOW}: {e}")
+            self.log.append(f"keepalive: {e}")
+
     # -- one run --
 
     def own_runs(self, query: str) -> list[Json]:
@@ -1212,21 +1258,44 @@ class Train:
         return list(self.api("GITHUB_TOKEN")("GET", path)["workflow_runs"])
 
     def run(self) -> int:
-        """One poll. A failed run does not start the next run's window, so what it saw is posted later."""
+        """One poll. Only a failure to read this workflow's own runs fails the run (the window then stays put)."""
         runs: list[Json] = self.own_runs("per_page=100")
         own: list[Json] = [r for r in runs if int(r["id"]) == self.run_id]
         self.T = parse_time(own[0]["run_started_at"]) if own else self.now()
-        self.S, _ = window(runs, self.run_id, self.T)
+        self.S, s_run = window(runs, self.run_id, self.T)
         self.E = epoch(runs, self.T, self.kickoff_now)
         self.say(
             f"Window ({_iso(self.S)}, {_iso(self.T)}], epoch {_iso(self.E)}{', dry run' if self.dry else ''}"
         )
+        prev: dict[str, datetime | None] = self.prev_errors(s_run)
+        self.say(f"Previously failing: {', '.join(sorted(prev)) or 'none'}")
+        errors: dict[str, str] = {}
+        S: datetime = self.S
         for key in ORDER:
-            self.notify_observed(key)
+            # A repository whose events could not be read in earlier runs posts them now (within a day).
+            owed: datetime | None = prev.get(key)
+            self.S = max(min(owed, S), self.T - WINDOW_CAP) if owed else S
+            try:
+                self.notify_observed(key)
+            except Exception as e:  # noqa: BLE001 - one repository's error never stops the others
+                self.error(errors, key, e, owed=self.S)
+        self.S = S
         for key in ORDER:
-            self.act(key)
-        if self.in_w(self.E) and self.T <= self.E + KICKOFF_TTL and not self.acted():
+            if key in errors:
+                continue  # its state could not be read
+            try:
+                self.act(key)
+            except Exception as e:  # noqa: BLE001 - one repository's error never stops the others
+                self.error(errors, key, e)
+        link: str = f"https://github.com/{self.own_repo}/actions/runs/{self.run_id}"
+        for key in sorted(errors.keys() - prev):
+            full, why = self.repo(key).full, errors[key][:300]
+            title: str = f"{full}: the release train failed"
+            self.post("workflow_error", full, title, "", "failed", why, link)
+        if self.in_w(self.E) and self.T <= self.E + KICKOFF_TTL and not errors and not self.acted():
             self.post("kickoff_idle", self.own_repo, "kickoff ran: nothing releasable", "", "idle")
+        if self.in_w(self.E):
+            self.keepalive()
         return 0
 
     def act(self, key: str) -> None:

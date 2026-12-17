@@ -1,4 +1,4 @@
-# The OpenJD release train: one run reads GitHub, PyPI and crates.io and moves a weekly release
+# The OpenJD release train: every 10 minutes one run reads GitHub, PyPI and crates.io and moves a weekly release
 # through openjd-rs -> openjd-model -> openjd-sessions -> {openjd-cli, deadline-cloud-worker-agent}. All the logic
 # is in .github/scripts/release_train.py (tests: .github/workflows/code_quality.yml).
 #
@@ -6,16 +6,18 @@
 # each repository's own "Release: Bump" after a bump PR is merged or at the weekly kickoff (Monday 15:00 UTC, or a
 # run dispatched with kickoff), and posts to Slack what to merge or fix.
 #
-# Runs only when dispatched. A dry run writes and posts nothing.
+# Inert until the variable RELEASE_TRAIN_ENABLED is true: the job is skipped, so the run concludes skipped and the
+# next enabled run posts what happened meanwhile, within the last 24 hours. A dry run works without it and writes
+# and posts nothing.
 # Secrets:
 #   CI_TOKEN                the machine user's token. It needs push, pull requests and workflow dispatch on
 #                           openjd-model-for-python, openjd-sessions-for-python, openjd-cli and
-#                           deadline-cloud-worker-agent, and read on openjd-rs: a fine-grained token with
-#                           Contents, Pull requests and Actions read/write, or a classic token with the repo and
-#                           workflow scopes.
+#                           deadline-cloud-worker-agent, read on openjd-rs, and workflow enable on this repository:
+#                           a fine-grained token with Contents, Pull requests and Actions read/write on those
+#                           repositories and this one, or a classic token with the repo and workflow scopes.
 #   CI_TOKEN_AWS_DEADLINE   optional: a token for aws-deadline when CI_TOKEN does not cover that organization.
 #   SLACK_WEBHOOK_URL, SLACK_WEBHOOK_URL_ACTION   Slack Workflow webhooks (the second for posts someone must act on).
-# Variable: RELEASE_TRAIN_CONFIG (optional JSON, see config() in the script) points the
+# Variables: RELEASE_TRAIN_ENABLED; RELEASE_TRAIN_CONFIG (optional JSON, see config() in the script) points the
 # train at other owners and branches, for example a set of forks.
 #
 # Known trade-off: the openjd-model crate bump (cargo update, cargo-about, scripts/check_third_party_licenses.sh)
@@ -26,6 +28,8 @@ name: Release train
 run-name: ${{ inputs.kickoff && 'Release train kickoff' || 'Release train poll' }}${{ inputs.dry_run && ' (dry run)' || '' }}
 
 on:
+  schedule:
+    - cron: "7-59/10 * * * *"
   workflow_dispatch:
     inputs:
       kickoff:
@@ -44,10 +48,15 @@ concurrency:
 permissions:
   actions: read # this workflow's own runs
   contents: read
+  checks: read # the previous run's annotations
 
 jobs:
   train:
+    # Disabled, the job is skipped and the run concludes skipped, so it never starts the next run's window: what
+    # happens while the train is disabled is posted once it is enabled again.
+    if: vars.RELEASE_TRAIN_ENABLED == 'true' || inputs.dry_run
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
