@@ -269,6 +269,37 @@ class Reg(rt.Registry):
         return self.pypi.get((package, version), T - timedelta(days=9))
 
 
+class Resp:
+    def __init__(self, status: int) -> None:
+        self.status = status
+
+    def __enter__(self) -> Resp:
+        return self
+
+    def __exit__(self, *a: object) -> None:
+        return None
+
+
+class SlackServer:
+    """Webhooks by URL: each answers a status, records the URLs it was posted to."""
+
+    def __init__(self, answers: dict[str, int] | None = None) -> None:
+        self.answers: dict[str, int] = answers or {}
+        self.urls: list[str] = []
+
+    def __call__(self, req: Any, timeout: float) -> Resp:
+        url: str = req.full_url
+        self.urls.append(url)
+        status: int = self.answers.get(url, 200)
+        if status >= 400:
+            raise urllib.error.HTTPError(url, status, "no", {}, io.BytesIO(b"invalid_token"))  # type: ignore[arg-type]
+        return Resp(status)
+
+
+DEFAULT_HOOK: str = "https://hooks.example/default-secret"
+ACTION_HOOK: str = "https://hooks.example/action-secret"
+
+
 def make(
     hub: Hub,
     reg: Reg | None = None,
@@ -278,6 +309,7 @@ def make(
     check: Callable[[rt.Repo], bool] = lambda r: False,
     cfg: rt.Config | None = None,
     sleeps: list[float] | None = None,
+    server: SlackServer | None = None,
 ) -> rt.Train:
     def rust(r: rt.Repo, c: dict[str, str]) -> dict[str, str]:
         return {f: f"{f} {c}" for f in rt.RUST_FILES}
@@ -294,6 +326,7 @@ def make(
         sleep=(sleeps if sleeps is not None else []).append,
         check=check,
         bump_rust=rust,
+        hooks=rt.Webhooks(DEFAULT_HOOK, ACTION_HOOK, opener=server or SlackServer()),
     )
 
 
@@ -303,6 +336,10 @@ def recorder(seen: list[str], answer: bool) -> Callable[[rt.Repo], bool]:
         return answer
 
     return check
+
+
+def events(train: rt.Train) -> list[tuple[str, str]]:
+    return [(b["event"], b["repo"]) for b in train.sent]
 
 
 # -- pins -------------------------------------------------------------------------------------------------------
@@ -421,7 +458,7 @@ def test_branch_name_is_a_hash_of_the_sorted_targets() -> None:
     )
 
 
-# -- epoch, release check ---------------------------------------------------------------------------------------
+# -- window, epoch, filters -------------------------------------------------------------------------------------
 
 
 def _own(
@@ -435,6 +472,21 @@ def _own(
     }
 
 
+def test_window_starts_at_the_newest_earlier_success_that_is_not_a_dry_run() -> None:
+    runs = [
+        _own(1, T - timedelta(minutes=30)),
+        _own(2, T - timedelta(minutes=20), "failure"),
+        _own(3, T - timedelta(minutes=10), title="Release train poll (dry run)"),
+        _own(4, T),
+    ]
+    assert rt.window(runs, 4, T) == (T - timedelta(minutes=30), 1)
+
+
+def test_window_is_capped_at_a_day_and_is_an_hour_on_the_first_run() -> None:
+    assert rt.window([_own(1, T - timedelta(days=3))], 9, T) == (T - timedelta(hours=24), 1)
+    assert rt.window([], 9, T) == (T - timedelta(hours=1), None)
+
+
 def test_epoch_is_monday_1500_or_a_later_kickoff_run_but_not_a_dry_one() -> None:
     monday = datetime(2026, 12, 14, 15, 0, tzinfo=UTC)
     assert rt.epoch([], T, False) == monday
@@ -443,6 +495,15 @@ def test_epoch_is_monday_1500_or_a_later_kickoff_run_but_not_a_dry_one() -> None
     assert rt.epoch([_own(1, kick, title="Release train kickoff (dry run)")], T, False) == monday
     assert rt.epoch([], T, True) == T
     assert rt.epoch([], monday - timedelta(minutes=1), False) == monday - timedelta(days=7)
+
+
+def test_runner_only_counts_only_failures_without_steps() -> None:
+    no_steps = {"conclusion": "failure", "steps": []}
+    assert (
+        rt.runner_only([no_steps, {"conclusion": "cancelled"}, {"conclusion": "success"}]) is True
+    )
+    assert rt.runner_only([no_steps, {"conclusion": "failure", "steps": [{"name": "x"}]}]) is False
+    assert rt.runner_only([{"conclusion": "success"}]) is False
 
 
 def test_releasable_by_print_tag() -> None:
@@ -454,11 +515,77 @@ def test_releasable_by_print_tag() -> None:
         rt.releasable(2, "", "boom", lambda t: True, lambda t: True)
 
 
-def test_a_quiet_run_writes_nothing() -> None:
+# -- notify -----------------------------------------------------------------------------------------------------
+
+
+def test_a_quiet_run_posts_and_writes_nothing() -> None:
     hub = Hub()
     train = make(hub)
     assert train.run() == 0
-    assert hub.writes == []
+    assert events(train) == [] and hub.writes == []
+
+
+def test_released_is_posted_only_in_the_window_holding_published_at() -> None:
+    hub = Hub()
+    hub.repo(CLI)["releases"].append(release("0.14.1", T - timedelta(minutes=5)))
+    hub.repo(WA)["releases"].append(
+        release("0.33.1", T - timedelta(minutes=15))
+    )  # in the previous window
+    train = make(hub)
+    train.run()
+    assert events(train) == [("released", CLI)]
+    assert train.sent[0]["title"] == "\U0001f680 Released openjd-cli 0.14.1"
+
+
+def test_new_model_event_time_is_published_plus_15m_when_pypi_is_ready() -> None:
+    hub, reg = Hub(), Reg()
+    hub.repo(MODEL)["releases"].append(release("0.15.1", T - timedelta(minutes=20)))
+    reg.pypi[("openjd-model", "0.15.1")] = T - timedelta(minutes=19)
+    train = make(hub, reg)
+    train.run()
+    assert events(train) == [("new_model_on_pypi", MODEL)]
+    assert train.sent[0]["action"] == "import openjd-model 0.15.1"
+
+
+def test_new_model_event_moves_to_a_late_pypi_upload_time() -> None:
+    hub, reg = Hub(), Reg()
+    hub.repo(MODEL)["releases"].append(release("0.15.1", T - timedelta(minutes=40)))
+    reg.pypi[("openjd-model", "0.15.1")] = T - timedelta(
+        minutes=2
+    )  # published+15m is in an older window
+    train = make(hub, reg)
+    train.run()
+    assert events(train) == [("new_model_on_pypi", MODEL)]
+
+
+def test_new_model_is_not_posted_while_pypi_lacks_it() -> None:
+    hub = Hub()
+    hub.repo(MODEL)["releases"].append(release("0.15.1", T - timedelta(minutes=20)))
+
+    class NoPypi(Reg):
+        def pypi_upload(self, package: str, version: str) -> datetime | None:
+            return None if version == "0.15.1" else T - timedelta(days=9)
+
+    train = make(hub, NoPypi())
+    train.run()
+    assert ("new_model_on_pypi", MODEL) not in events(train)
+
+
+def test_release_pr_and_rs_release_plz_pr_are_posted_when_created_in_the_window() -> None:
+    hub = Hub()
+    hub.repo(SESSIONS)["pulls"].append(
+        pr(5, "bump/0.16.0", SESSIONS, T - timedelta(minutes=3), "chore(release): 0.16.0")
+    )
+    hub.repo(RS)["pulls"].append(
+        pr(6, "release-plz-2026", RS, T - timedelta(minutes=3), "chore: release")
+    )
+    train = make(hub)
+    train.run()
+    assert sorted(events(train)) == [("release_pr_opened", RS), ("release_pr_opened", SESSIONS)]
+    rs_post = next(b for b in train.sent if b["repo"] == RS)
+    assert "close and reopen" in rs_post["reason"]
+    sessions_post = next(b for b in train.sent if b["repo"] == SESSIONS)
+    assert sessions_post["version"] == "0.16.0"
 
 
 def _open_train_pr(
@@ -478,6 +605,64 @@ def _open_train_pr(
     )
     hub.repo(full)["pulls"].append(p)
     return p
+
+
+def test_bump_ci_failed_is_posted_for_a_first_attempt_failure_only() -> None:
+    hub = Hub()
+    _open_train_pr(hub, SESSIONS)
+    hub.repo(SESSIONS)["ci"] = [
+        run(
+            31,
+            T - timedelta(minutes=6),
+            name="Code Quality",
+            conclusion="failure",
+            head_sha="head1",
+        )
+    ]
+    hub.repo(SESSIONS)["jobs"][31] = [{"conclusion": "failure", "steps": [{"name": "Run Linting"}]}]
+    train = make(hub)
+    train.run()
+    assert events(train) == [("bump_ci_failed", SESSIONS)]
+    assert train.sent[0]["action"] == "fix openjd-sessions-for-python 7"
+
+
+def test_bump_ci_failed_is_not_reposted_for_a_rerun_or_a_runner_only_failure() -> None:
+    hub = Hub()
+    _open_train_pr(hub, SESSIONS)
+    hub.repo(SESSIONS)["ci"] = [
+        run(
+            31,
+            T - timedelta(minutes=6),
+            name="Code Quality",
+            conclusion="failure",
+            head_sha="head1",
+            attempt=2,
+        ),
+        run(
+            32,
+            T - timedelta(minutes=6),
+            name="Code Quality",
+            conclusion="failure",
+            head_sha="head1",
+        ),
+    ]
+    hub.repo(SESSIONS)["jobs"][32] = [
+        {"conclusion": "failure", "steps": []},
+        {"conclusion": "cancelled"},
+    ]
+    train = make(hub)
+    train.run()
+    assert events(train) == []
+
+
+def test_a_failed_release_workflow_posts_workflow_error() -> None:
+    hub = Hub()
+    hub.repo(CLI)["runs"][rt.PUBLISH_WORKFLOW] = [
+        run(41, T - timedelta(minutes=8), conclusion="failure", name="Release: Publish")
+    ]
+    train = make(hub)
+    train.run()
+    assert events(train) == [("workflow_error", CLI)]
 
 
 # -- edge -------------------------------------------------------------------------------------------------------
@@ -592,6 +777,23 @@ def test_edge_supersedes_every_untouched_open_train_pr_and_keeps_a_touched_one()
     assert len(hub.wrote("POST", f"{SESSIONS}/pulls")) == 1
     closed = [p for m, p, b in hub.writes if m == "PATCH" and b == {"state": "closed"}]
     assert sorted(closed) == [f"/repos/{SESSIONS}/pulls/5", f"/repos/{SESSIONS}/pulls/7"]
+
+
+def test_edge_posts_stale_once_for_a_human_touched_pr_when_a_parent_releases() -> None:
+    hub = Hub()
+    hub.repo(MODEL)["releases"].append(release("0.17.0", T - timedelta(minutes=4)))
+    _open_train_pr(hub, SESSIONS, sha="old")
+    hub.repo(SESSIONS)["files"][("old", "pyproject.toml")] = SESSIONS_PY.replace(
+        "0.15,< 0.16", "0.16,< 0.17"
+    )
+    hub.repo(SESSIONS)["commits"][7] = [{"author": {"login": "a-person"}}]
+    train = make(hub)
+    train.run()
+    stale = [b for b in train.sent if b["event"] == "bump_ci_failed"]
+    assert [(b["status"], b["action"]) for b in stale] == [
+        ("stale", "fix openjd-sessions-for-python 7")
+    ]
+    assert hub.wrote("POST", f"{SESSIONS}/pulls") == []
 
 
 def test_wa_targets_copy_the_model_range_from_the_sessions_tag() -> None:
@@ -764,7 +966,7 @@ def _failed_bump(
 
 
 @pytest.mark.parametrize("step", ["NextSemver"])
-def test_a_bump_that_released_nothing_settles_the_parent(step: str) -> None:
+def test_a_bump_that_released_nothing_settles_the_parent_and_is_not_an_error(step: str) -> None:
     hub = Hub()
     _merged_model_pr(hub)
     _failed_bump(hub, step=step)
@@ -774,6 +976,7 @@ def test_a_bump_that_released_nothing_settles_the_parent(step: str) -> None:
     assert [p["title"] for p in hub.wrote("POST", f"{SESSIONS}/pulls")] == [
         "feat!: Require openjd-model 0.16"
     ]
+    assert ("workflow_error", MODEL) not in events(train)
 
 
 @pytest.mark.parametrize(
@@ -785,7 +988,7 @@ def test_a_bump_that_released_nothing_settles_the_parent(step: str) -> None:
         pytest.param("cancelled", "NextSemver", NO_RELEASE_LOG, id="cancelled"),
     ],
 )
-def test_a_bump_that_failed_otherwise_holds_the_children(
+def test_a_bump_that_failed_otherwise_holds_the_children_and_posts_once(
     conclusion: str, step: str, log: str | None
 ) -> None:
     hub = Hub()
@@ -796,6 +999,7 @@ def test_a_bump_that_failed_otherwise_holds_the_children(
     train.run()
     assert hub.wrote("POST", f"{SESSIONS}/pulls") == []
     assert any("sessions: waiting for model" in line for line in train.log)
+    assert events(train).count(("workflow_error", MODEL)) == 1
 
 
 def test_a_release_after_the_merge_settles_the_parent() -> None:
@@ -878,7 +1082,24 @@ def test_kickoff_expires_a_day_after_the_epoch() -> None:
     assert checked == [] and hub.writes == []
 
 
-# -- dry run, config ---------------------------------------------------------------------------------------------
+def test_kickoff_idle_is_posted_once_when_nothing_is_releasable() -> None:
+    hub = Hub()
+    train = make(hub, kickoff=True, check=lambda r: False)
+    train.run()
+    assert events(train) == [("kickoff_idle", OWN)]
+
+
+def test_rs_release_plz_pr_is_reminded_at_the_epoch() -> None:
+    hub = Hub()
+    hub.repo(RS)["pulls"].append(
+        pr(6, "release-plz-2026", RS, T - timedelta(days=3), "chore: release")
+    )
+    train = make(hub, kickoff=True)
+    train.run()
+    assert ("release_pr_opened", RS) in events(train)
+
+
+# -- errors, dry run, Slack ---------------------------------------------------------------------------------------
 
 
 def test_an_error_reading_the_trains_own_runs_fails_the_run() -> None:
@@ -888,12 +1109,15 @@ def test_an_error_reading_the_trains_own_runs_fails_the_run() -> None:
         make(hub).run()
 
 
-def test_a_dry_run_writes_nothing() -> None:
+def test_a_dry_run_writes_nothing_and_sends_nothing() -> None:
     hub = Hub()
     _model_0_16(hub)
-    train = make(hub, dry=True)
+    hub.repo(CLI)["releases"].append(release("0.14.1", T - timedelta(minutes=5)))
+    server = SlackServer()
+    train = make(hub, dry=True, server=server)
     train.run()
-    assert hub.writes == []
+    assert hub.writes == [] and server.urls == []
+    assert ("released", CLI) in events(train)
     assert any("dry run, would open release-train/bump-" in line for line in train.log)
 
 
@@ -902,7 +1126,7 @@ STAGING_CONFIG: str = """{
   "branches": {"openjd-rs": "staging", "openjd-model-for-python": "staging",
                "openjd-sessions-for-python": "staging", "openjd-cli": "staging",
                "deadline-cloud-worker-agent": "staging"},
-  "prereleases": true, "pypi": false
+  "prereleases": true, "pypi": false, "title_prefix": "[staging] "
 }"""
 
 
@@ -911,11 +1135,53 @@ def test_a_config_variable_moves_every_repository_and_admits_prereleases() -> No
     assert {r.owner for r in cfg.repos.values()} == {"someone"} and {
         r.branch for r in cfg.repos.values()
     } == {"staging"}
-    assert cfg.prereleases and not cfg.pypi
+    assert cfg.prereleases and not cfg.pypi and cfg.title_prefix == "[staging] "
     up = rt.config("")
     assert up.repos["rs"].branch == "main" and up.repos["wa"].owner == "aws-deadline"
     assert {r.full for r in up.repos.values()} == {MODEL, SESSIONS, CLI, WA, RS}
-    assert not up.prereleases and up.pypi
+    assert not up.prereleases and up.pypi and up.title_prefix == ""
+
+
+def test_slack_sends_action_events_to_the_action_webhook_and_retries_a_4xx_on_the_default(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    server = SlackServer({ACTION_HOOK: 400})
+    train = make(Hub(), server=server)
+    train.post("bump_ci_failed", SESSIONS, "x", "", "", "", "", "fix openjd-sessions-for-python 7")
+    train.post("released", SESSIONS, "y")
+    assert server.urls == [ACTION_HOOK, DEFAULT_HOOK, DEFAULT_HOOK]
+    out: str = capsys.readouterr().out
+    assert "secret" not in out and "HTTP 400" in out
+
+
+def test_slack_does_not_repeat_an_action_post_after_a_5xx() -> None:
+    server = SlackServer({ACTION_HOOK: 503})
+    train = make(Hub(), server=server, cfg=rt.config(STAGING_CONFIG))
+    train.post("new_model_on_pypi", MODEL, "z")
+    assert server.urls == [ACTION_HOOK]
+    assert train.sent[0]["title"].startswith("[staging] \U0001f4e5 ")
+    assert set(train.sent[0]) == {
+        "event",
+        "title",
+        "repo",
+        "version",
+        "status",
+        "reason",
+        "link",
+        "action",
+    }
+
+
+def test_a_crash_is_posted_when_the_previous_run_that_ran_succeeded() -> None:
+    ok, skipped, failed = (
+        _own(3, T - timedelta(minutes=10)),
+        _own(4, T - timedelta(minutes=5), "skipped"),
+        _own(2, T - timedelta(minutes=20), "failure"),
+    )
+    dry = _own(5, T - timedelta(minutes=2), "failure", "Release train poll (dry run)")
+    assert rt.crash_should_post([dry, skipped, ok, failed], 9) is True
+    assert rt.crash_should_post([skipped, failed, ok], 9) is False
+    assert rt.crash_should_post([skipped], 9) is True
 
 
 def test_the_branch_of_a_merged_bump_pr_is_deleted_unless_an_open_pr_uses_it() -> None:
@@ -1002,6 +1268,16 @@ def test_a_malformed_config_is_refused(text: str, message: str) -> None:
 def test_a_config_branch_may_hold_a_slash() -> None:
     cfg = rt.config('{"branches": {"openjd-cli": "release/rt-ci"}}')
     assert cfg.repos["cli"].branch == "release/rt-ci" and cfg.repos["wa"].branch == "mainline"
+
+
+def test_a_config_title_prefix_must_be_a_string() -> None:
+    with pytest.raises(ValueError, match="title_prefix must be a string"):
+        rt.config('{"title_prefix": 1}')
+
+
+def test_a_crash_report_falls_back_to_the_default_config_when_the_variable_is_malformed() -> None:
+    assert rt.crash_config('{"owners": {"someone": "x"}}') == rt.config()
+    assert rt.crash_config(STAGING_CONFIG) == rt.config(STAGING_CONFIG)
 
 
 def test_set_python_refuses_a_requirement_it_cannot_place_on_one_line() -> None:

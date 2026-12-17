@@ -4,7 +4,9 @@
 # openjd-rs -> openjd-model -> openjd-sessions -> {openjd-cli, deadline-cloud-worker-agent}.
 #
 # Every run reads the whole state from GitHub, PyPI and crates.io, so every step is idempotent and nothing is
-# stored between runs. A person merges every PR.
+# stored between runs. A person merges every PR; Slack says what to merge or fix.
+#   notify   posts what happened in this run's window W = (S, T]: T is this run's start, S the start of the newest
+#            earlier successful run that was not a dry run. Each event has one fixed time, so it is posted once.
 #   edge     opens one bump PR per child, on a fresh release-train/bump-<hash> branch, once no parent is settling.
 #   merged   dispatches the child's own Release: Bump after its bump PR is merged.
 #   kickoff  in the 24 hours after the weekly epoch, dispatches Release: Bump of each repository with something
@@ -34,6 +36,9 @@ from typing import Any
 KICKOFF_WEEKDAY = 0  # Monday
 KICKOFF_HOUR_UTC = 15
 KICKOFF_TTL = timedelta(hours=24)
+WINDOW_CAP = timedelta(hours=24)
+FIRST_WINDOW = timedelta(hours=1)
+PYPI_LAG = timedelta(minutes=15)
 WAIT_FOR_RUN_S = 60.0
 WAIT_POLL_S = 5.0
 CLOSED_PAGES = 5  # closed PRs are read newest update first, at most this many pages of 100
@@ -42,6 +47,7 @@ BRANCH_PREFIX = "release-train/bump-"
 BUMP_WORKFLOW = "release_bump.yml"
 PUBLISH_WORKFLOW = "release_publish.yml"
 SELF_WORKFLOW = "release_train.yml"
+DRY_SUFFIX = "(dry run)"
 KICKOFF_TITLE = "Release train kickoff"
 TOKEN = "CI_TOKEN"
 TOKEN_AWS_DEADLINE = "CI_TOKEN_AWS_DEADLINE"
@@ -53,12 +59,16 @@ CARGO_ABOUT = "0.9.3"
 ORDER = ("rs", "model", "sessions", "cli", "wa")
 RELEASE_PR = re.compile(r"chore\(release\): (\d+\.\d+\.\d+)")
 VERSION_TAG = re.compile(r"\d+\.\d+\.\d+")
+CRATE_TAG = re.compile(r"(openjd-[a-z-]+)-v(\d+\.\d+\.\d+)")
 PRINT_TAG = re.compile(r"v?\d{1,9}\.\d{1,9}\.\d{1,9}(?:-[0-9A-Za-z.-]{1,60})?")
 # The Release: Bump step that runs `semantic-release --strict version` (in the shared reusable bump workflow), and
 # what that command prints when it exits 2 because nothing is releasable.
 VERSION_STEP = "NextSemver"
 NO_RELEASE = re.compile(r"No release will be made, \S+ has already been released!")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# A Release: Bump or Release: Publish run that ended like this is posted (unless the Bump released nothing).
+RUN_ENDS = {"failure": "failed", "cancelled": "was cancelled", "timed_out": "timed out"}
+RUN_ENDS["startup_failure"] = "failed to start"
 Json = dict[str, Any]
 
 # -- config -----------------------------------------------------------------------------------------------------
@@ -73,6 +83,7 @@ class Repo:
     package: str
     parents: tuple[str, ...]
     token_env: str
+    ci: tuple[str, ...] = ()  # PR CI workflows whose failure on a bump PR is posted
 
     @property
     def full(self) -> str:
@@ -84,6 +95,7 @@ class Config:
     repos: dict[str, Repo]
     prereleases: bool = False  # whether a GitHub prerelease counts as a release
     pypi: bool = True  # whether a Python parent must be on PyPI before a child bumps to it
+    title_prefix: str = ""  # put before every Slack title
 
 
 OJD, AWSD, ML = "OpenJobDescription", "aws-deadline", "mainline"
@@ -95,7 +107,10 @@ UPSTREAM: dict[str, tuple[str, str, str, str, str]] = {
     "cli": (OJD, "openjd-cli", ML, "openjd-cli", "sessions,model"),
     "wa": (AWSD, "deadline-cloud-worker-agent", ML, "deadline-cloud-worker-agent", "sessions"),
 }
-CONFIG_KEYS = {"owners", "branches", "prereleases", "pypi"}
+# key: the PR CI workflows whose failure on a bump PR is posted
+CQ = "Code Quality"
+CI: dict[str, str] = {"model": f"{CQ},Rust Quality", "sessions": CQ, "cli": CQ, "wa": CQ}
+CONFIG_KEYS = {"owners", "branches", "prereleases", "pypi", "title_prefix"}
 OWNER_NAME = re.compile(r"[A-Za-z0-9._-]+")
 BRANCH_NAME = re.compile(r"[A-Za-z0-9._/-]+")
 
@@ -103,7 +118,7 @@ BRANCH_NAME = re.compile(r"[A-Za-z0-9._/-]+")
 def config(text: str = "") -> Config:
     """The train's repositories with upstream defaults, changed by the JSON object `text` (the RELEASE_TRAIN_CONFIG
     variable): {"owners": {upstream owner: owner}, "branches": {repository name: branch}, "prereleases": bool,
-    "pypi": bool}. Every key is optional. Anything else is a ValueError: an unknown key, an
+    "pypi": bool, "title_prefix": str}. Every key is optional. Anything else is a ValueError: an unknown key, an
     owner or branch that is not a plain name, a flag that is not a JSON boolean."""
     doc: Any = json.loads(text) if text.strip() else {}
     if not isinstance(doc, dict):
@@ -118,10 +133,13 @@ def config(text: str = "") -> Config:
     for key, (owner, name, branch, package, parents) in UPSTREAM.items():
         token: str = TOKEN_AWS_DEADLINE if owner == AWSD else TOKEN
         up: tuple[str, ...] = tuple(filter(None, parents.split(",")))
+        ci: tuple[str, ...] = tuple(filter(None, CI.get(key, "").split(",")))
         branch = branches.get(name, branch)
-        repos[key] = Repo(key, owners.get(owner, owner), name, branch, package, up, token)
+        repos[key] = Repo(key, owners.get(owner, owner), name, branch, package, up, token, ci)
     flags: tuple[bool, bool] = (_flag(doc, "prereleases", False), _flag(doc, "pypi", True))
-    return Config(repos, *flags)
+    if not isinstance(prefix := doc.get("title_prefix", ""), str):
+        raise ValueError("RELEASE_TRAIN_CONFIG title_prefix must be a string")
+    return Config(repos, *flags, prefix)
 
 
 def _names(doc: Json, field: str, keys: set[str], name: re.Pattern[str]) -> dict[str, str]:
@@ -146,6 +164,15 @@ def _flag(doc: Json, field: str, default: bool) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"RELEASE_TRAIN_CONFIG {field} must be true or false")
     return value
+
+
+def crash_config(text: str) -> Config:
+    """The config for reporting a failed run: a malformed RELEASE_TRAIN_CONFIG (itself a likely cause of the failure)
+    falls back to the defaults, so the failure is still posted."""
+    try:
+        return config(text)
+    except ValueError:
+        return config()
 
 
 def parse_time(text: Any) -> datetime:
@@ -358,7 +385,94 @@ def branch_name(targets: dict[str, str]) -> str:
     return BRANCH_PREFIX + hashlib.sha256(text.encode()).hexdigest()[:8]
 
 
+# -- notify: neutral Slack posts --------------------------------------------------------------------------------
+
+EMOJI = {
+    "bump_pr_opened": "\u2b06\ufe0f",
+    "bump_ci_failed": "\U0001f6e0\ufe0f",
+    "release_pr_opened": "\U0001f4e6",
+    "released": "\U0001f680",
+    "new_model_on_pypi": "\U0001f4e5",
+    "workflow_error": "\U0001f6a8",
+    "kickoff_idle": "\U0001f4a4",
+}
+ACTION_EVENTS = frozenset({"bump_ci_failed", "new_model_on_pypi"})
+PAYLOAD = ("event", "title", "repo", "version", "status", "reason", "link", "action")
+PR_TITLES = {
+    "bump_pr_opened": "bump PR #{} ready to review",
+    "bump_ci_failed": "bump PR #{} needs a fix",
+}
+RS_REMINDER = "release-plz PR; close and reopen it to run CI"
+
+
+@dataclass(frozen=True)
+class Webhooks:
+    """Slack Workflow webhooks. Action events go to the action webhook; one it rejects with a 4xx goes to the
+    default webhook (a timeout or 5xx may follow a delivered post, so it is not repeated). Never raises, and never
+    prints a webhook URL."""
+
+    default: str
+    action: str
+    opener: Callable[..., Any] = urllib.request.urlopen
+
+    def _send(self, url: str, body: dict[str, str]) -> tuple[int, str]:
+        if not url.strip().startswith("https://"):
+            return 0, "not sent: no https webhook is configured"
+        req = urllib.request.Request(
+            url.strip(), json.dumps(body).encode(), {"Content-Type": "application/json"}
+        )
+        try:
+            with self.opener(req, timeout=10) as resp:
+                status: int = int(getattr(resp, "status", 0) or 0)
+        except urllib.error.HTTPError as e:
+            return e.code, f"not sent: HTTP {e.code}"
+        except Exception as e:  # noqa: BLE001 - a post never fails the run
+            return 0, f"not sent: {type(e).__name__}"
+        return status, (
+            f"sent (HTTP {status})" if 200 <= status < 300 else f"not sent: HTTP {status}"
+        )
+
+    def deliver(self, body: dict[str, str]) -> str:
+        action: bool = body["event"] in ACTION_EVENTS and bool(self.action.strip())
+        status, outcome = self._send(self.action if action else self.default, body)
+        if action and 400 <= status < 500 and self.default.strip():
+            outcome += f"; default webhook: {self._send(self.default, body)[1]}"
+        return outcome
+
+
 # -- poll helpers -----------------------------------------------------------------------------------------------
+
+
+def _dry(run: Json) -> bool:
+    return str(run.get("display_title", "")).endswith(DRY_SUFFIX)
+
+
+def window(runs: list[Json], current_id: int, now: datetime) -> tuple[datetime, int | None]:
+    """S of W = (S, T]: the start of the newest earlier successful run that was not a dry run (capped at T-24h;
+    T-1h when there is none), and that run's id."""
+    done: list[Json] = [
+        r
+        for r in runs
+        if int(r["id"]) != current_id
+        and r.get("conclusion") == "success"
+        and not _dry(r)
+        and parse_time(r["run_started_at"]) < now
+    ]
+    if not done:
+        return now - FIRST_WINDOW, None
+    last: Json = max(done, key=lambda r: parse_time(r["run_started_at"]))
+    return max(parse_time(last["run_started_at"]), now - WINDOW_CAP), int(last["id"])
+
+
+def crash_should_post(runs: list[Json], run_id: int) -> bool:
+    """A crash is posted once: when the newest earlier run that ran (not a dry run, not skipped while the train was
+    disabled) succeeded, or there is none. `runs` is newest first."""
+    ran: list[Json] = [
+        r
+        for r in runs
+        if int(r["id"]) != run_id and r.get("conclusion") != "skipped" and not _dry(r)
+    ]
+    return not ran or ran[0].get("conclusion") == "success"
 
 
 def epoch(runs: list[Json], now: datetime, kickoff_now: bool) -> datetime:
@@ -373,6 +487,22 @@ def epoch(runs: list[Json], now: datetime, kickoff_now: bool) -> datetime:
         parse_time(r["run_started_at"]) for r in runs if r.get("display_title") == KICKOFF_TITLE
     ]
     return max([slot, *[s for s in starts if s <= now], *([now] if kickoff_now else [])])
+
+
+def runner_only(jobs: list[Json]) -> bool:
+    """Whether a failed CI run failed only on the runner side: every job that did not pass was cancelled, did not
+    start, or failed before running any step (a job never acquired by a runner has no steps)."""
+    seen: bool = False
+    for job in jobs:
+        conclusion: Any = job.get("conclusion")
+        if conclusion in ("success", "skipped", "neutral"):
+            continue
+        if conclusion in ("failure", "timed_out") and job.get("steps"):
+            return False
+        if conclusion not in ("failure", "timed_out", "cancelled", "startup_failure"):
+            return False
+        seen = True
+    return seen
 
 
 def releasable(
@@ -505,14 +635,18 @@ class Train:
     dry: bool = False
     own_repo: str = ""  # this workflow's repository and run
     run_id: int = 0
+    hooks: Webhooks = Webhooks("", "")
     kickoff_now: bool = False
     now: Callable[[], datetime] = _now
     sleep: Callable[[float], None] = time.sleep
     check: Callable[[Repo], bool] = check_release
     bump_rust: Callable[[Repo, dict[str, str]], dict[str, str]] = rust_bump
     T: datetime = field(default_factory=_now)
+    S: datetime = field(default_factory=_now)
     E: datetime = field(default_factory=_now)
     log: list[str] = field(default_factory=list)
+    sent: list[dict[str, str]] = field(default_factory=list)
+    held: set[str] = field(default_factory=set)
     _st: dict[str, State] = field(default_factory=dict)
     _targets: dict[str, dict[str, str] | None] = field(default_factory=dict)
     _user: dict[str, Json] = field(default_factory=dict)
@@ -525,6 +659,9 @@ class Train:
 
     def get(self, key: str, path: str) -> Any:
         return self.api(self.repo(key).token_env)("GET", f"/repos/{self.repo(key).full}{path}")
+
+    def in_w(self, t: datetime) -> bool:
+        return self.S < t <= self.T
 
     def say(self, text: str) -> None:
         self.log.append(text)
@@ -547,8 +684,8 @@ class Train:
         return self._st[key]
 
     def _closed_prs(self, key: str) -> list[Json]:
-        """Closed PRs, newest update first, until the page is older than the newest merged train PR
-        seen (a train PR merged later was updated later, so it cannot be further down)."""
+        """Closed PRs, newest update first, until the page is older than both the window and the newest merged
+        train PR seen (a train PR merged later was updated later, so it cannot be further down)."""
         out: list[Json] = []
         query: str = "state=closed&sort=updated&direction=desc&per_page=100"
         for page in range(1, CLOSED_PAGES + 1):
@@ -558,7 +695,7 @@ class Train:
             if len(prs) < 100:
                 break
             last: datetime = parse_time(prs[-1].get("updated_at") or prs[-1]["created_at"])
-            if merged and last < max(merged):
+            if last < self.S and merged and last < max(merged):
                 break
         return out
 
@@ -900,6 +1037,10 @@ class Train:
             self.close_others(key, pr, f"superseded by #{new['number']}")
             return f"superseded #{pr['number']} by #{new['number']}"
         self.close_others(key, pr, f"superseded by #{pr['number']}")
+        latest: list[datetime] = [n[1] for p in self.repo(key).parents if (n := self.newest(p))]
+        if latest and self.in_w(max(latest)):
+            why: str = f"newer parent releases are out and a person changed bump PR #{pr['number']}"
+            self.post_pr("bump_ci_failed", key, pr, "stale", why)
         return f"#{pr['number']} is stale and human-touched"
 
     def close_others(self, key: str, keep: Json, why: str) -> None:
@@ -926,6 +1067,9 @@ class Train:
     def kickoff(self, key: str) -> str:
         st: State = self.st(key)
         if key == "rs":
+            pr: Json | None = next((p for p in st.open_prs if self.is_release_pr("rs", p)), None)
+            if self.in_w(self.E) and pr is not None:
+                self.post_pr("release_pr_opened", "rs", pr, "", RS_REMINDER)
             return ""
         if (
             self.T > self.E + KICKOFF_TTL
@@ -939,11 +1083,127 @@ class Train:
             self.targets(key) is not None or self.open_train_pr(key) is not None
         )
         if waiting or own:
+            self.held.add(key)
             return f"kickoff held ({', '.join(waiting) or 'own bump pending'})"
         if not self.check(self.repo(key)):
             return "kickoff: nothing releasable"
         self.dispatch(key)
         return "kickoff dispatched Release: Bump"
+
+    # -- notify --
+
+    def post(
+        self, event: str, repo: str, title: str, version: str = "", status: str = "", *more: str
+    ) -> None:
+        """Post {event,title,repo,version,status,reason,link,action}; `more` is reason, link, action."""
+        title = f"{self.cfg.title_prefix}{EMOJI[event]} {title}"
+        values: tuple[str, ...] = (event, title, repo, version, status, *more, "", "", "")
+        body: dict[str, str] = dict(zip(PAYLOAD, values[: len(PAYLOAD)], strict=True))
+        self.sent.append(body)
+        dry: str = f"dry run, not sent: {json.dumps(body, ensure_ascii=False)}"
+        print(f"Slack {event} ({repo}): {dry if self.dry else self.hooks.deliver(body)}")
+
+    def post_pr(self, event: str, key: str, pr: Json, status: str, reason: str) -> None:
+        r, n = self.repo(key), pr["number"]
+        what: str = PR_TITLES.get(event, "release PR #{} ready to merge").format(n)
+        version: str = m.group(1) if (m := RELEASE_PR.fullmatch(str(pr.get("title", "")))) else ""
+        link: str = str(pr.get("html_url", f"https://github.com/{r.full}/pull/{n}"))
+        action: str = f"fix {r.name} {n}" if event == "bump_ci_failed" else ""
+        self.post(event, r.full, f"{r.full} {what}", version, status, reason, link, action)
+
+    def notify_observed(self, key: str) -> None:
+        r, st = self.repo(key), self.st(key)
+        for rel in st.releases:
+            published, tag = parse_time(rel["published_at"]), str(rel["tag_name"])
+            crate: re.Match[str] | None = CRATE_TAG.fullmatch(tag)
+            name, version = (crate.group(1), crate.group(2)) if crate else (r.package, tag)
+            if self.in_w(published):
+                link: str = str(rel.get("html_url", ""))
+                self.post(
+                    "released", r.full, f"Released {name} {version}", version, "released", "", link
+                )
+            if (
+                key == "model"
+                and VERSION_TAG.fullmatch(tag)
+                and self.T - published < timedelta(days=3)
+            ):
+                self._new_model(rel, published)
+        train: list[Json] = self.train_prs(key, "open") + self.train_prs(key, "closed")
+        for pr in st.open_prs + st.closed_prs:
+            if not self.in_w(parse_time(pr["created_at"])):
+                continue
+            if self.is_release_pr(key, pr):
+                why: str = RS_REMINDER if key == "rs" else "Release: Bump opened the release PR"
+                self.post_pr("release_pr_opened", key, pr, "awaiting merge", why)
+            elif pr in train:
+                why = "the release train opened a bump PR"
+                self.post_pr("bump_pr_opened", key, pr, "awaiting review", why)
+        if key != "rs" and (pr0 := self.open_train_pr(key)) is not None:
+            self._ci_failed(key, pr0)
+        for run in st.bump_runs + st.publish_runs:
+            ended: str = RUN_ENDS.get(str(run.get("conclusion")), "")
+            if not ended or not self.in_w(parse_time(run["updated_at"])):
+                continue
+            if run in st.bump_runs and self.noop_bump(key, run):
+                self.say(f"{key}: {run['name']} released nothing; not posted")
+                continue
+            what: str = f"{run['name']} {ended}"
+            link = str(run.get("html_url", ""))
+            self.post("workflow_error", r.full, f"{r.full}: {what}", "", "failed", what, link)
+
+    def _new_model(self, rel: Json, published: datetime) -> None:
+        version: str = str(rel["tag_name"])
+        assets: list[datetime] = [parse_time(a["created_at"]) for a in rel.get("assets") or []]
+        if self.cfg.pypi:
+            uploaded: datetime | None = self.registry.pypi_upload("openjd-model", version)
+        else:
+            uploaded = min(assets, default=None)  # a prerelease's first asset stands in for PyPI
+        # Not on PyPI yet: the event time is the upload time, in a later window.
+        if uploaded is not None and self.in_w(max(published + PYPI_LAG, uploaded)):
+            fields: list[str] = [
+                version,
+                "on PyPI" if self.cfg.pypi else "prerelease",
+                f"openjd-model {version}",
+            ]
+            fields += [
+                f"https://pypi.org/project/openjd-model/{version}/",
+                f"import openjd-model {version}",
+            ]
+            self.post(
+                "new_model_on_pypi",
+                self.repo("model").full,
+                f"openjd-model {version} is on PyPI",
+                *fields,
+            )
+
+    def _ci_failed(self, key: str, pr: Json) -> None:
+        path: str = f"/actions/runs?head_sha={pr['head']['sha']}&event=pull_request&per_page=50"
+        for run in self.get(key, path)["workflow_runs"]:
+            if (
+                run.get("name") not in self.repo(key).ci
+                or int(run.get("run_attempt", 1)) != 1
+                or run.get("conclusion") != "failure"
+                or not self.in_w(parse_time(run["updated_at"]))
+            ):
+                continue
+            name, n = run["name"], pr["number"]
+            if runner_only(
+                self.get(key, f"/actions/runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
+            ):
+                self.say(f"{key}: {name} on #{n} failed on the runners only; not posted")
+                continue
+            self.post_pr("bump_ci_failed", key, pr, "ci_failed", f"{name} failed on bump PR #{n}")
+
+    def acted(self) -> bool:
+        """Whether any repository released, opened a release PR or was held since the epoch (💤 is then moot)."""
+        if any(s.busy for s in self._st.values()) or self.held:
+            return True
+        sts: list[State] = [self.st(k) for k in ORDER[1:]]
+        return any(parse_time(x["published_at"]) >= self.E for s in sts for x in s.releases) or any(
+            self.is_release_pr(k, p) and parse_time(p["created_at"]) >= self.E
+            for k, s in zip(ORDER[1:], sts, strict=True)
+            for p in s.open_prs + s.closed_prs
+        )
 
     # -- one run --
 
@@ -952,14 +1212,21 @@ class Train:
         return list(self.api("GITHUB_TOKEN")("GET", path)["workflow_runs"])
 
     def run(self) -> int:
-        """One pass down the chain."""
+        """One poll. A failed run does not start the next run's window, so what it saw is posted later."""
         runs: list[Json] = self.own_runs("per_page=100")
         own: list[Json] = [r for r in runs if int(r["id"]) == self.run_id]
         self.T = parse_time(own[0]["run_started_at"]) if own else self.now()
+        self.S, _ = window(runs, self.run_id, self.T)
         self.E = epoch(runs, self.T, self.kickoff_now)
-        self.say(f"Epoch {_iso(self.E)}{', dry run' if self.dry else ''}")
+        self.say(
+            f"Window ({_iso(self.S)}, {_iso(self.T)}], epoch {_iso(self.E)}{', dry run' if self.dry else ''}"
+        )
+        for key in ORDER:
+            self.notify_observed(key)
         for key in ORDER:
             self.act(key)
+        if self.in_w(self.E) and self.T <= self.E + KICKOFF_TTL and not self.acted():
+            self.post("kickoff_idle", self.own_repo, "kickoff ran: nothing releasable", "", "idle")
         return 0
 
     def act(self, key: str) -> None:
@@ -968,6 +1235,14 @@ class Train:
         )
         steps.append(self.kickoff(key))
         self.say(f"{key}: {'; '.join(s for s in steps if s) or 'nothing to do'}")
+
+    def crash(self) -> int:
+        """The script failed before or while posting: post once, when the previous run that ran succeeded."""
+        if crash_should_post(self.own_runs("status=completed&per_page=20"), self.run_id):
+            link: str = f"https://github.com/{self.own_repo}/actions/runs/{self.run_id}"
+            title, why = f"{self.own_repo}: Release train failed", "the release train run failed"
+            self.post("workflow_error", self.own_repo, title, "", "failed", why, link)
+        return 0
 
 
 def _train_ref(pr: Json) -> bool:
@@ -990,15 +1265,20 @@ def main(argv: list[str]) -> int:
         return github(token)
 
     dry: bool = env.get("RT_DRY_RUN") == "true"
-    train: Train = Train(config(env.get("RELEASE_TRAIN_CONFIG", "")), api, Registry(), dry)
+    crash: bool = argv[1:] == ["crash"]
+    cfg: Config = (crash_config if crash else config)(env.get("RELEASE_TRAIN_CONFIG", ""))
+    train: Train = Train(cfg, api, Registry(), dry)
     train.own_repo, train.run_id = env["GITHUB_REPOSITORY"], int(env["GITHUB_RUN_ID"])
     train.kickoff_now = env.get("RT_KICKOFF") == "true"
+    hook, action_hook = env.get("SLACK_WEBHOOK_URL", ""), env.get("SLACK_WEBHOOK_URL_ACTION", "")
+    train.hooks = Webhooks(hook, action_hook)
     try:
-        return train.run()
+        return train.crash() if crash else train.run()
     finally:
         if summary := env.get("GITHUB_STEP_SUMMARY", ""):
+            lines: list[str] = train.log + [f"Slack: {b['title']}" for b in train.sent]
             with open(summary, "a", encoding="utf-8") as f:
-                f.write("```\n" + "\n".join(train.log) + "\n```\n")
+                f.write("```\n" + "\n".join(lines) + "\n```\n")
 
 
 if __name__ == "__main__":
